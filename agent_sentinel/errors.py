@@ -360,6 +360,98 @@ class NoPolicyForWriteError(PolicyViolationError):
         )
 
 
+def _decimal_or_none(value: Any) -> Any:
+    """A Decimal from a gateway string field; None when absent or unreadable."""
+    from decimal import Decimal, InvalidOperation
+
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, Decimal):
+        return value
+    try:
+        return Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+
+
+class ValueDeniedError(PolicyViolationError):
+    """
+    Raised when a value-declared action (``guarded_action(value_field=...,
+    currency=...)``) is denied on its value: a ``value_*`` reason code from the
+    gateway, or a local ``value_unreadable`` when the amount cannot be read or
+    the gateway cannot be reached to vouch for it.
+
+    Subclasses PolicyViolationError so every existing handler still catches it.
+    ``limit``, ``headroom`` and ``amount`` are Decimals (or None); ``next_step``
+    is the platform's guidance for what to do instead, and is included in the
+    message when present.
+    """
+
+    def __init__(
+        self,
+        message: str | None = None,
+        *,
+        reason_code: str = "value_unreadable",
+        action_name: str | None = None,
+        amount: Any = None,
+        currency: str | None = None,
+        limit: Any = None,
+        headroom: Any = None,
+        next_step: str | None = None,
+        details: dict[str, Any] | None = None,
+    ):
+        self.reason_code = reason_code
+        self.amount = _decimal_or_none(amount)
+        self.currency = currency
+        self.limit = _decimal_or_none(limit)
+        self.headroom = _decimal_or_none(headroom)
+        self.next_step = next_step
+
+        if message is None:
+            name = f"'{action_name}'" if action_name else "action"
+            message = f"Value authority denied {name}: {reason_code}"
+        if next_step:
+            message = f"{message}. {next_step}"
+
+        details = dict(details or {})
+        for key, val in (
+            ("amount", self.amount),
+            ("currency", currency),
+            ("limit", self.limit),
+            ("headroom", self.headroom),
+            ("next_step", next_step),
+        ):
+            if val is not None:
+                details[key] = str(val)
+
+        PolicyViolationError.__init__(
+            self,
+            message=message,
+            policy_rule="value_authority",
+            action_name=action_name,
+            details=details,
+            reason_code=reason_code,
+            retry_guidance=next_step,
+            recoverable=False,
+        )
+
+
+class ActionNotExecuted(Exception):
+    """
+    Raise this (or a subclass) from a guarded function to say the action did
+    not run, so nothing it guards (no money, no side effect) took effect.
+
+    For a value-declared action this releases the value hold instead of
+    keeping it counted. Any other exception from the guarded function keeps
+    the hold counted at its amount, because the action may already have moved
+    money before it raised. The exception is re-raised to the caller
+    unchanged.
+
+    Raise it only when you know the action had no effect, for example when
+    your own validation fails before the payment call.
+    """
+
+
 class RemediationPayload:
     """
     Machine-readable remediation information returned when an action is blocked.

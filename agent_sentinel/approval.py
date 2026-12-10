@@ -171,6 +171,13 @@ class ApprovalClient:
     
     _config: ApprovalConfig | None = None
     _lock = threading.Lock()
+    _http_client: httpx.Client | None = None
+
+    @classmethod
+    def _get_http_client(cls) -> httpx.Client:
+        if cls._http_client is None:
+            cls._http_client = httpx.Client(timeout=10.0)
+        return cls._http_client
     
     @classmethod
     def configure(
@@ -250,17 +257,20 @@ class ApprovalClient:
             params["run_id"] = run_id
         
         try:
-            with httpx.Client(timeout=10.0) as client:
-                response = client.post(url, params=params, headers=headers)
+            if isinstance(httpx.Client, type):
+                response = cls._get_http_client().post(url, params=params, headers=headers)
+            else:
+                with httpx.Client(timeout=10.0) as client:
+                    response = client.post(url, params=params, headers=headers)
                 
-                if response.status_code == 200:
-                    data = response.json()
-                    if data.get("requires_approval"):
-                        return data
-                    return None
-                else:
-                    logger.warning(f"Approval check failed: {response.status_code}")
-                    return None
+            if response.status_code == 200:
+                data = response.json()
+                if data.get("requires_approval"):
+                    return data
+                return None
+            else:
+                logger.warning(f"Approval check failed: {response.status_code}")
+                return None
                     
         except Exception as e:
             logger.error(f"Error checking approval requirement: {e}")
@@ -300,30 +310,37 @@ class ApprovalClient:
         headers["Content-Type"] = "application/json"
         
         try:
-            with httpx.Client(timeout=10.0) as client:
-                import json
-                from .ledger import SafeEncoder
-                
-                # Use SafeEncoder to handle non-serializable objects in inputs
-                content = json.dumps(request.to_dict(), cls=SafeEncoder)
-                
-                response = client.post(
+            import json
+            from .ledger import SafeEncoder
+
+            # Use SafeEncoder to handle non-serializable objects in inputs
+            content = json.dumps(request.to_dict(), cls=SafeEncoder)
+
+            if isinstance(httpx.Client, type):
+                response = cls._get_http_client().post(
                     url,
                     content=content,
                     headers=headers,
                 )
-                
-                if response.status_code == 201:
-                    data = response.json()
-                    approval_id = str(data.get("id"))
-                    logger.info(f"Approval request submitted: {approval_id}")
-                    return approval_id
-                else:
-                    raise NetworkError(
-                        f"Failed to submit approval request: {response.status_code}",
-                        status_code=response.status_code,
-                        endpoint=url,
+            else:
+                with httpx.Client(timeout=10.0) as client:
+                    response = client.post(
+                        url,
+                        content=content,
+                        headers=headers,
                     )
+
+            if response.status_code == 201:
+                data = response.json()
+                approval_id = str(data.get("id"))
+                logger.info(f"Approval request submitted: {approval_id}")
+                return approval_id
+            else:
+                raise NetworkError(
+                    f"Failed to submit approval request: {response.status_code}",
+                    status_code=response.status_code,
+                    endpoint=url,
+                )
                     
         except httpx.RequestError as e:
             raise NetworkError(
@@ -358,23 +375,26 @@ class ApprovalClient:
         headers = build_identity_headers(cls._config.api_token)
         
         try:
-            with httpx.Client(timeout=10.0) as client:
-                response = client.get(url, headers=headers)
+            if isinstance(httpx.Client, type):
+                response = cls._get_http_client().get(url, headers=headers)
+            else:
+                with httpx.Client(timeout=10.0) as client:
+                    response = client.get(url, headers=headers)
                 
-                if response.status_code == 200:
-                    return ApprovalResponse.from_dict(response.json())
-                elif response.status_code == 404:
-                    raise NetworkError(
-                        f"Approval request not found: {approval_id}",
-                        status_code=404,
-                        endpoint=url,
-                    )
-                else:
-                    raise NetworkError(
-                        f"Failed to poll approval status: {response.status_code}",
-                        status_code=response.status_code,
-                        endpoint=url,
-                    )
+            if response.status_code == 200:
+                return ApprovalResponse.from_dict(response.json())
+            elif response.status_code == 404:
+                raise NetworkError(
+                    f"Approval request not found: {approval_id}",
+                    status_code=404,
+                    endpoint=url,
+                )
+            else:
+                raise NetworkError(
+                    f"Failed to poll approval status: {response.status_code}",
+                    status_code=response.status_code,
+                    endpoint=url,
+                )
                     
         except httpx.RequestError as e:
             raise NetworkError(
@@ -736,5 +756,11 @@ class ApprovalClient:
         """Reset the approval client configuration."""
         with cls._lock:
             cls._config = None
+            if cls._http_client is not None:
+                try:
+                    cls._http_client.close()
+                except Exception:
+                    pass
+                cls._http_client = None
 
 

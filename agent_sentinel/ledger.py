@@ -16,6 +16,7 @@ import uuid
 import logging
 import datetime
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -75,6 +76,7 @@ class Ledger:
     """
     _initialized = False
     _log_path: Path | None = None
+    _write_lock = threading.RLock()
 
     @classmethod
     def setup(cls):
@@ -140,6 +142,9 @@ class Ledger:
         run_id: str | None = None,
         inputs_redacted: bool = False,
         impact: str | None = None,
+        reservation_id: str | None = None,
+        value_reservation_id: str | None = None,
+        value_settle: str | None = None,
     ):
         """
         Appends a structured log entry to the local JSONL file.
@@ -209,15 +214,20 @@ class Ledger:
             entry["inputs_redacted"] = True
         if impact is not None:
             entry["impact"] = impact
+        if reservation_id is not None:
+            entry["reservation_id"] = reservation_id
+        if value_reservation_id is not None:
+            # Value hold: ingest keeps it counted unless value_settle is
+            # "release" (the action did not run).
+            entry["value_reservation_id"] = value_reservation_id
+            entry["value_settle"] = value_settle or "reconcile"
 
         try:
-            # We use 'a' (append) mode. 
-            # This is generally atomic for small writes on POSIX, 
-            # though extreme high concurrency might need file locking later.
-            with open(cls._log_path, "a", encoding="utf-8") as f:
-                # cls=SafeEncoder is the magic that prevents crashes
-                json_str = json.dumps(entry, cls=SafeEncoder)
-                f.write(json_str + "\n")
+            with cls._write_lock:
+                with open(cls._log_path, "a", encoding="utf-8") as f:
+                    # cls=SafeEncoder is the magic that prevents crashes
+                    json_str = json.dumps(entry, cls=SafeEncoder)
+                    f.write(json_str + "\n")
                 
         except Exception as e:
             # Last line of defense: if disk is full or file is locked.

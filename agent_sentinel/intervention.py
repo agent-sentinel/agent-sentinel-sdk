@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import json
 import logging
+import threading
 from pathlib import Path
 from datetime import datetime, timezone, UTC
 from typing import Any
@@ -128,6 +129,7 @@ class InterventionTracker:
     
     _intervention_file: Path | None = None
     _initialized: bool = False
+    _write_lock = threading.RLock()
     
     @classmethod
     def initialize(cls, intervention_file: str | None = None) -> None:
@@ -205,8 +207,9 @@ class InterventionTracker:
         # Write to local file
         try:
             from .ledger import SafeEncoder
-            with open(cls._intervention_file, "a") as f:
-                f.write(json.dumps(intervention.to_dict(), cls=SafeEncoder) + "\n")
+            with cls._write_lock:
+                with open(cls._intervention_file, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(intervention.to_dict(), cls=SafeEncoder) + "\n")
             
             logger.info(
                 f"Intervention recorded: {intervention_type.value} -> {outcome.value} "

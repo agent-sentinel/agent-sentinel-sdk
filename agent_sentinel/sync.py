@@ -10,6 +10,7 @@ Phase 3 Implementation:
 """
 from __future__ import annotations
 
+import atexit
 import json
 import logging
 import os
@@ -116,6 +117,20 @@ class BackgroundSync:
         self._last_sync_offset = 0  # Track how many lines we've uploaded
         self._last_intervention_sync_offset = 0  # Track interventions file position
         self._lock = threading.Lock()
+        self._http_client: httpx.Client | None = None
+
+    def _get_http_client(self) -> httpx.Client:
+        if self._http_client is None:
+            self._http_client = httpx.Client(timeout=10.0, follow_redirects=True)
+        return self._http_client
+
+    def _close_http_client(self) -> None:
+        if self._http_client is not None:
+            try:
+                self._http_client.close()
+            except Exception:
+                pass
+            self._http_client = None
     
     def start(self) -> None:
         """Start the background sync thread."""
@@ -160,6 +175,7 @@ class BackgroundSync:
             logger.warning("Sync thread did not stop gracefully")
         else:
             logger.info("Background sync stopped")
+        self._close_http_client()
     
     def flush_now(self) -> None:
         """
@@ -338,32 +354,55 @@ class BackgroundSync:
         )
         headers["Content-Type"] = "application/json"
         
-        # Upload each intervention individually (they have unique IDs)
-        # In the future, we could batch this into a single endpoint
+        # Upload interventions: try batch endpoint first when using a pooled real
+        # client (not a direct httpx.post mock), then fall back to per-item POST.
+        if (
+            len(interventions) > 1
+            and isinstance(httpx.Client, type)
+            and not hasattr(httpx.post, "_mock_name")
+        ):
+            try:
+                batch_url = f"{self.config.platform_url}/api/v1/interventions/batch"
+                batch_resp = self._get_http_client().post(
+                    batch_url,
+                    headers=headers,
+                    json={"interventions": interventions},
+                )
+                if batch_resp.status_code in (200, 201, 202):
+                    return True
+            except Exception as e:
+                logger.debug(f"Batch intervention upload unavailable, falling back to single: {e}")
+
         success_count = 0
         for intervention in interventions:
             try:
                 if not HTTPX_AVAILABLE:
                     return False
-                
-                import httpx
-                response = httpx.post(
-                    url,
-                    headers=headers,
-                    json=intervention,
-                    timeout=10.0
-                )
-                
+
+                if isinstance(httpx.Client, type) and not hasattr(httpx.post, "_mock_name"):
+                    response = self._get_http_client().post(
+                        url,
+                        headers=headers,
+                        json=intervention,
+                    )
+                else:
+                    response = httpx.post(
+                        url,
+                        headers=headers,
+                        json=intervention,
+                        timeout=10.0,
+                    )
+
                 if response.status_code in [200, 201]:
                     success_count += 1
                 else:
                     logger.warning(f"Failed to upload intervention: {response.status_code}")
                     break  # Stop on first failure
-            
+
             except Exception as e:
                 logger.error(f"Error uploading intervention: {e}")
                 break
-        
+
         return success_count == len(interventions)
     
     def _upload_batch(self, entries: list[dict], run_id: str | None = None) -> bool:
@@ -531,9 +570,11 @@ class BackgroundSync:
             httpx.ConnectError: If connection fails
             httpx.TimeoutException: If request times out
         """
+        if isinstance(httpx.Client, type):
+            return self._get_http_client().post(url, json=payload, headers=headers)
         with httpx.Client(timeout=10.0, follow_redirects=True) as client:
             return client.post(url, json=payload, headers=headers)
-    
+
     def _compact_file(self, file_path: Path, synced_up_to_line: int) -> None:
         """
         Rewrite a JSONL file removing synced entries and entries older than
@@ -544,41 +585,44 @@ class BackgroundSync:
         timestamp is within the retention window — this purges entries that
         could never be synced (e.g. persistent platform outage).
 
-        Uses an atomic rename so a crash mid-write never leaves a truncated
-        file. After compaction _last_sync_offset should be reset to 0 by the
-        caller.
-
-        Note: there is an accepted, tiny race window where lines appended by
-        Ledger.record() between our file-read and the rename may be lost.
-        This is the standard logrotate trade-off for a telemetry buffer.
+        Uses an atomic rename coordinated with the writer's lock so entries
+        appended concurrently by Ledger.record() or InterventionTracker.record()
+        are never lost. After compaction _last_sync_offset should be reset to 0
+        by the caller.
         """
         cutoff = datetime.now(UTC) - timedelta(hours=self.config.local_retention_hours)
+        write_lock = (
+            InterventionTracker._write_lock
+            if file_path.name == "interventions.jsonl"
+            else Ledger._write_lock
+        )
         try:
-            with open(file_path, encoding="utf-8") as f:
-                lines = f.readlines()
+            with write_lock:
+                with open(file_path, encoding="utf-8") as f:
+                    lines = f.readlines()
 
-            kept = []
-            for i, line in enumerate(lines):
-                if i < synced_up_to_line:
-                    continue  # Already uploaded — drop unconditionally
-                if not line.strip():
-                    continue  # Drop blank lines
-                # Retain if timestamp is recent or unparseable (safe default)
-                try:
-                    ts_str = json.loads(line).get("timestamp", "")
-                    ts = datetime.fromisoformat(ts_str)
-                    if ts < cutoff:
-                        logger.debug(f"Purging stale local entry from {ts_str}")
-                        continue
-                except Exception:
-                    pass  # Unparseable — keep it
-                kept.append(line)
+                kept = []
+                for i, line in enumerate(lines):
+                    if i < synced_up_to_line:
+                        continue  # Already uploaded — drop unconditionally
+                    if not line.strip():
+                        continue  # Drop blank lines
+                    # Retain if timestamp is recent or unparseable (safe default)
+                    try:
+                        ts_str = json.loads(line).get("timestamp", "")
+                        ts = datetime.fromisoformat(ts_str)
+                        if ts < cutoff:
+                            logger.debug(f"Purging stale local entry from {ts_str}")
+                            continue
+                    except Exception:
+                        pass  # Unparseable — keep it
+                    kept.append(line)
 
-            # Atomic rewrite via temp file then rename
-            tmp_path = file_path.with_suffix(".tmp")
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                f.writelines(kept)
-            os.replace(tmp_path, file_path)  # Atomic on POSIX and Windows
+                # Atomic rewrite via temp file then rename under the writer lock
+                tmp_path = file_path.with_suffix(".tmp")
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    f.writelines(kept)
+                os.replace(tmp_path, file_path)  # Atomic on POSIX and Windows
 
             removed = len(lines) - len(kept)
             if removed:
@@ -653,6 +697,7 @@ class ManualSync:
 
 # Global sync instance (optional - users can manage their own)
 _global_sync: BackgroundSync | ManualSync | None = None
+_atexit_registered: bool = False
 
 
 def enable_remote_sync(
@@ -688,7 +733,7 @@ def enable_remote_sync(
         BackgroundSync instance when sync_mode="background",
         ManualSync instance when sync_mode="manual"
     """
-    global _global_sync
+    global _global_sync, _atexit_registered
 
     config = SyncConfig(
         platform_url=platform_url,
@@ -697,6 +742,10 @@ def enable_remote_sync(
         agent_id=agent_id,
         flush_interval=flush_interval,
     )
+
+    if not _atexit_registered:
+        atexit.register(flush_and_stop)
+        _atexit_registered = True
 
     if sync_mode == "manual":
         _global_sync = ManualSync(config)

@@ -5,6 +5,54 @@ All notable changes to AgentSentinel SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.2] - 2026-12-10
+
+Adds money limits (value authority) for guarded actions, and wires the gateway,
+kill switch and approvals into `configure()`. Existing code keeps working
+unchanged: every new behaviour applies only when you opt in, or when your
+policy has money limits.
+
+### Added
+
+- **Money limits.** `@guarded_action` and `@sentinel_tool` now take
+  `value_field` and `currency`, e.g.
+  `@guarded_action(name="issue_refund", value_field="amount", currency="AUD")`.
+  - **What the platform does with it.** The SDK reads the amount from the
+    call's arguments and sends it to the platform. The platform then decides
+    against the policy's money limits: auto-approve below an amount, never
+    above an amount, and daily and per-mission totals per agent and per org,
+    counted separately for each currency.
+  - **`value_field` paths.** `value_field` is a dotted path. The first part is
+    the parameter name, and a number indexes a list. Dicts and lists are
+    supported; objects aren't.
+  - **Amounts.** Pass them as `Decimal` or strings. They are sent as plain
+    decimal strings.
+- `ValueDeniedError`, a `PolicyViolationError` subclass, with `reason_code`,
+  `limit`, `headroom`, `amount`, `currency` and `next_step`.
+- `ActionNotExecuted`. Raise it from a guarded function to say the action did
+  not happen, so its held amount is released. Any other exception keeps the
+  amount counted, because the money may already have moved.
+- `configure()` now accepts:
+  - `gateway_mode=True`: decide every guarded call on the platform.
+  - `enable_kill_switch=True`.
+  - `session_budget` and `rate_limits`.
+- `configure()` now always sets up the approvals client.
+- `GatewayClient` and `GatewayDecision` are exported.
+
+### Changed
+
+- **Actions that declare an amount never fail open.** If the amount can't be
+  read, or the platform can't be reached, the action does not run, whatever
+  the enforcement mode.
+- **Actions under money limits in local policy mode.** When a synced policy
+  has money limits for an action, local policy mode now refuses that action
+  unless it declares `value_field` and goes through the platform.
+- **Every exit after the platform allows a call is now recorded.** This
+  includes a missing approval handler and an approval handler that raises, so
+  holds are always settled.
+- **HTTP connections are pooled** for the approvals, kill switch and gateway
+  clients.
+
 ## [0.6.1] - 2026-10-28
 
 Raises the minimum supported Python to 3.11 (see **Changed**), rewrites the PyPI

@@ -35,6 +35,7 @@ from .errors import (
     EvidenceViolationError,
     PolicyNotConfiguredError,
     NoPolicyForWriteError,
+    ValueDeniedError,
 )
 from .intervention import InterventionTracker, InterventionType, InterventionOutcome
 
@@ -110,6 +111,9 @@ class PolicyConfig:
     loop_default_enabled: bool = False
     # Budget warning thresholds (percentage of budget consumed at which to emit a BUDGET_WARNING)
     budget_warning_thresholds: list[int] = field(default_factory=lambda: [80])
+    # Actions a platform value rule covers ("*" = every action). Value rules
+    # are enforced only by the gateway, so the local engine denies these.
+    value_ruled_actions: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -932,6 +936,12 @@ class PolicyEngine:
                             budget
                         )
             
+            # Value-ruled actions (union): enforced only through the gateway.
+            if policy.get("value_ruled_actions"):
+                cls._config.value_ruled_actions = list(dict.fromkeys(
+                    cls._config.value_ruled_actions + list(policy["value_ruled_actions"])
+                ))
+
             # Merge denied actions (union)
             if policy.get("denied_actions"):
                 cls._config.denied_actions = list(set(
@@ -1147,6 +1157,9 @@ class PolicyEngine:
         config = cls._config
 
         try:
+            # 0. Value rules are enforced only by the gateway.
+            cls._check_value_ruled(action, config)
+
             # 1. Check denied/allowed lists
             if action in config.denied_actions:
                 raise PolicyViolationError(
@@ -1310,8 +1323,27 @@ class PolicyEngine:
         ) from exc
 
     @classmethod
+    def _check_value_ruled(cls, action: str, config: Any) -> None:
+        """Deny an action a platform value rule covers: only the gateway can
+        enforce money limits, and a call that reaches the local engine declared
+        no amount (a value-declared call always goes to the gateway)."""
+        ruled = getattr(config, "value_ruled_actions", None) or []
+        if action in ruled or "*" in ruled:
+            raise ValueDeniedError(
+                f"Action '{action}' is covered by a value rule, which only the "
+                "gateway can enforce",
+                reason_code="value_unreadable",
+                action_name=action,
+                next_step=(
+                    "declare value_field and currency on this action so it is "
+                    "decided by the gateway"
+                ),
+            )
+
+    @classmethod
     def _check_non_budget_rules(cls, action: str, config: Any) -> None:
-        """Deny list, allowlist and rate limit. Shared by both entry points."""
+        """Value rules, deny list, allowlist and rate limit. Shared by both entry points."""
+        cls._check_value_ruled(action, config)
         if action in config.denied_actions:
             raise PolicyViolationError(
                 f"Action '{action}' is on the denied list",
@@ -1703,3 +1735,375 @@ class PolicyEngine:
             cls._env_enforcement_checked = False
             cls._enforcement_mode_pinned = False
         cls._unconfigured_warning_emitted = False
+        GatewayClient.reset()
+
+
+@dataclass
+class GatewayDecision:
+    """Result from POST /api/v1/gateway/authorize or redeem."""
+    decision: str
+    reason_code: str
+    reservation_id: str | None = None
+    approval_request_id: str | None = None
+    decision_token: str | None = None
+    expires_at: str | None = None
+    # Value authority (present for value-declared actions). Decimals arrive as
+    # plain strings and stay strings here; ValueDeniedError converts to Decimal.
+    value_reservation_id: str | None = None
+    amount: str | None = None
+    currency: str | None = None
+    limit: str | None = None
+    headroom: str | None = None
+    next_step: str | None = None
+
+    @classmethod
+    def from_response(cls, data: dict, approval_request_id: str | None = None) -> GatewayDecision:
+        """Build from an authorize/redeem JSON body. Raises on a non-object body."""
+        if not isinstance(data, dict):
+            raise ValueError(f"gateway response is not an object: {type(data).__name__}")
+
+        def _str(key: str) -> str | None:
+            value = data.get(key)
+            return None if value is None else str(value)
+
+        return cls(
+            decision=data.get("decision", "deny"),
+            reason_code=data.get("reason_code", "UNKNOWN"),
+            reservation_id=_str("reservation_id") or None,
+            approval_request_id=_str("approval_request_id") or approval_request_id,
+            decision_token=data.get("decision_token"),
+            expires_at=data.get("expires_at"),
+            value_reservation_id=_str("value_reservation_id") or None,
+            amount=_str("amount"),
+            currency=_str("currency"),
+            limit=_str("limit"),
+            headroom=_str("headroom"),
+            next_step=_str("next_step"),
+        )
+
+
+def _gateway_deny_error(gw: GatewayDecision, action_name: str, message: str) -> PolicyViolationError:
+    """ValueDeniedError for a value_* reason code, PolicyViolationError otherwise."""
+    if isinstance(gw.reason_code, str) and gw.reason_code.startswith("value_"):
+        return ValueDeniedError(
+            f"{message}: {gw.reason_code}",
+            reason_code=gw.reason_code,
+            action_name=action_name,
+            amount=gw.amount,
+            currency=gw.currency,
+            limit=gw.limit,
+            headroom=gw.headroom,
+            next_step=gw.next_step,
+        )
+    return PolicyViolationError(
+        f"{message}: {gw.reason_code}",
+        policy_rule="gateway",
+        action_name=action_name,
+        reason_code=gw.reason_code,
+        recoverable=False,
+    )
+
+
+def _value_unreachable_error(action_name: str, why: str, currency: str | None) -> ValueDeniedError:
+    return ValueDeniedError(
+        f"Value authority could not vouch for '{action_name}' ({why}); value-declared "
+        "actions fail closed whatever the enforcement mode",
+        reason_code="value_unreadable",
+        action_name=action_name,
+        currency=currency,
+    )
+
+
+class GatewayClient:
+    """
+    Client for the platform's cryptographic Gateway authorize/redeem flow.
+
+    Delegates pre-execution authorization to POST /api/v1/gateway/authorize,
+    automatically polls and redeems gateway approvals when decision is
+    "require_approval", and returns the held reservation_id so the SDK ledger
+    settles the reservation on POST /api/v1/ingest.
+    """
+
+    _platform_url: str | None = None
+    _api_token: str | None = None
+    _enabled: bool = False
+    _lock = threading.Lock()
+    _http_client: Any = None
+
+    _IMPACT_MAP = {
+        "read": "minimal",
+        "minimal": "minimal",
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "critical": "critical",
+    }
+
+    @classmethod
+    def configure(
+        cls,
+        platform_url: str | None = None,
+        api_token: str | None = None,
+        enabled: bool = True,
+    ) -> None:
+        with cls._lock:
+            cls._platform_url = resolve_platform_url(platform_url)
+            cls._api_token = resolve_api_token(api_token)
+            cls._enabled = enabled
+
+    @classmethod
+    def is_configured(cls) -> bool:
+        return cls._enabled and cls._platform_url is not None and cls._api_token is not None
+
+    @classmethod
+    def _get_http_client(cls):
+        if cls._http_client is None:
+            cls._http_client = httpx.Client(timeout=10.0)
+        return cls._http_client
+
+    @classmethod
+    def compute_inputs_digest(cls, args: tuple, kwargs: dict) -> str:
+        import hashlib
+        from .ledger import SafeEncoder
+
+        canonical = json.dumps(
+            {"args": args, "kwargs": kwargs},
+            sort_keys=True,
+            cls=SafeEncoder,
+            separators=(",", ":"),
+        )
+        return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    @classmethod
+    def _post_json(cls, url: str, headers: dict, payload: dict | None = None):
+        if isinstance(httpx.Client, type):
+            return cls._get_http_client().post(url, headers=headers, json=payload)
+        with httpx.Client(timeout=10.0) as client:
+            return client.post(url, headers=headers, json=payload)
+
+    @classmethod
+    def authorize_sync(
+        cls,
+        action_name: str,
+        cost_usd: float = 0.0,
+        impact: str = "medium",
+        tags: list[str] | None = None,
+        args: tuple = (),
+        kwargs: dict | None = None,
+        agent_id: str | None = None,
+        run_id: str | None = None,
+        fail_closed: bool | None = None,
+        value: dict[str, Any] | None = None,
+    ) -> GatewayDecision | None:
+        """Authorize one call at the gateway.
+
+        ``value`` is the action's value claim, ``{"amount": "<plain decimal
+        string>" | None, "currency": "<ISO 4217>"}``, for value-declared
+        actions. A value-declared call fails closed whatever the enforcement
+        mode: unconfigured, unreachable, a non-200 or unparseable response,
+        an unexpected decision, or a locally unreadable amount all raise, so
+        the action never runs on an unvouched value.
+        """
+        value_declared = value is not None
+        currency = value.get("currency") if value_declared else None
+        if not cls.is_configured():
+            if value_declared:
+                raise _value_unreachable_error(action_name, "gateway not configured", currency)
+            return None
+        if not HTTPX_AVAILABLE:
+            if value_declared:
+                raise _value_unreachable_error(action_name, "httpx is not installed", currency)
+            PolicyEngine._handle_unconfigured(action_name, fail_closed=fail_closed, impact=impact)
+            return None
+
+        # Transport and parse failures of a value-declared action always take
+        # the fail_closed branch of the evaluation-error path.
+        error_fail_closed = True if value_declared else fail_closed
+
+        url = f"{cls._platform_url}/api/v1/gateway/authorize"
+        headers = build_identity_headers(cls._api_token, agent_id=agent_id, run_id=run_id)
+        headers["Content-Type"] = "application/json"
+
+        mapped_impact = cls._IMPACT_MAP.get((impact or "medium").lower(), "medium")
+        payload: dict[str, Any] = {
+            "action_name": action_name,
+            "impact": mapped_impact,
+            "inputs_digest": cls.compute_inputs_digest(args, kwargs or {}),
+            "estimated_cost_usd": cost_usd,
+            "tags": tags or [],
+        }
+        if run_id:
+            payload["run_id"] = run_id
+        if value_declared:
+            payload["value"] = value
+
+        try:
+            response = cls._post_json(url, headers=headers, payload=payload)
+        except Exception as exc:
+            PolicyEngine._raise_evaluation_error(action_name, error_fail_closed, exc, impact=impact)
+            return None
+
+        if response.status_code == 402:
+            detail: dict[str, Any] = {}
+            try:
+                detail = response.json().get("detail") or {}
+            except Exception:
+                detail = {}
+            raise BudgetExceededError(
+                f"Gateway budget exceeded for '{action_name}'",
+                spent=float(detail.get("spent", detail.get("monthly_spend_usd", cost_usd))),
+                limit=float(detail.get("limit", detail.get("budget_ceiling_usd", 0.0))),
+                budget_type=str(detail.get("budget_type", "organization_monthly")),
+            )
+
+        if response.status_code != 200:
+            PolicyEngine._raise_evaluation_error(
+                action_name,
+                error_fail_closed,
+                RuntimeError(f"Gateway returned {response.status_code}"),
+                impact=impact,
+            )
+            return None
+
+        if value_declared:
+            try:
+                gw = GatewayDecision.from_response(response.json())
+            except Exception as exc:
+                PolicyEngine._raise_evaluation_error(action_name, True, exc, impact=impact)
+                return None
+        else:
+            gw = GatewayDecision.from_response(response.json())
+
+        if gw.decision == "deny":
+            raise _gateway_deny_error(gw, action_name, f"Gateway denied action '{action_name}'")
+
+        if gw.decision == "require_approval" and gw.approval_request_id:
+            from .approval import ApprovalClient, ApprovalStatus
+
+            if not ApprovalClient.is_configured():
+                ApprovalClient.configure(platform_url=cls._platform_url, api_token=cls._api_token)
+
+            timeout = PolicyEngine.get_approval_timeout()
+            poll_interval = ApprovalClient._config.poll_interval if ApprovalClient._config else 5.0
+            start_time = time.time()
+            while True:
+                if time.time() - start_time > timeout:
+                    try:
+                        ApprovalClient.cancel_request(gw.approval_request_id)
+                    except Exception:
+                        pass
+                    raise PolicyViolationError(
+                        f"Gateway approval timed out after {timeout}s for '{action_name}'",
+                        policy_rule="gateway_approval",
+                        action_name=action_name,
+                        reason_code="APPROVAL_TIMEOUT",
+                    )
+                poll_resp = ApprovalClient.poll_status(gw.approval_request_id)
+                if poll_resp.status == ApprovalStatus.PENDING or poll_resp.status == ApprovalStatus.INFO_REQUESTED:
+                    time.sleep(poll_interval)
+                    continue
+                if poll_resp.status != ApprovalStatus.APPROVED:
+                    raise PolicyViolationError(
+                        f"Gateway approval {poll_resp.status.value} for '{action_name}'",
+                        policy_rule="gateway_approval",
+                        action_name=action_name,
+                        reason_code="APPROVAL_REJECTED",
+                    )
+                break
+
+            redeem_url = f"{cls._platform_url}/api/v1/gateway/approvals/{gw.approval_request_id}/redeem"
+            try:
+                redeem_resp = cls._post_json(redeem_url, headers=headers)
+            except Exception as exc:
+                if not value_declared:
+                    raise
+                PolicyEngine._raise_evaluation_error(action_name, True, exc, impact=impact)
+                return None
+            if redeem_resp.status_code != 200:
+                raise PolicyViolationError(
+                    f"Gateway approval redemption failed ({redeem_resp.status_code}) for '{action_name}'",
+                    policy_rule="gateway_approval",
+                    action_name=action_name,
+                    reason_code="APPROVAL_REDEEM_FAILED",
+                )
+            try:
+                gw = GatewayDecision.from_response(
+                    redeem_resp.json(), approval_request_id=gw.approval_request_id
+                )
+            except Exception as exc:
+                if not value_declared:
+                    raise
+                PolicyEngine._raise_evaluation_error(action_name, True, exc, impact=impact)
+                return None
+            if gw.decision != "allow":
+                raise _gateway_deny_error(
+                    gw, action_name, f"Gateway denied redeemed action '{action_name}'"
+                )
+
+        if value_declared:
+            if gw.decision != "allow":
+                # A require_approval with no approval to wait on, or a decision
+                # this SDK doesn't know: nothing vouched for the value.
+                PolicyEngine._raise_evaluation_error(
+                    action_name,
+                    True,
+                    RuntimeError(f"Gateway returned unexpected decision {gw.decision!r}"),
+                    impact=impact,
+                )
+                return None
+            if value.get("amount") is None:
+                # The platform must deny a null amount; one that didn't (an
+                # older build ignoring `value`) still never runs the action.
+                raise ValueDeniedError(
+                    f"Could not read the value of '{action_name}' from its arguments",
+                    reason_code="value_unreadable",
+                    action_name=action_name,
+                    currency=currency,
+                )
+
+        CostTracker.add_cost(action_name, cost_usd)
+        return gw
+
+    @classmethod
+    async def authorize_async(
+        cls,
+        action_name: str,
+        cost_usd: float = 0.0,
+        impact: str = "medium",
+        tags: list[str] | None = None,
+        args: tuple = (),
+        kwargs: dict | None = None,
+        agent_id: str | None = None,
+        run_id: str | None = None,
+        fail_closed: bool | None = None,
+        value: dict[str, Any] | None = None,
+    ) -> GatewayDecision | None:
+        import asyncio
+        if not cls.is_configured() and value is None:
+            return None
+        return await asyncio.to_thread(
+            cls.authorize_sync,
+            action_name=action_name,
+            cost_usd=cost_usd,
+            impact=impact,
+            tags=tags,
+            args=args,
+            kwargs=kwargs,
+            agent_id=agent_id,
+            run_id=run_id,
+            fail_closed=fail_closed,
+            value=value,
+        )
+
+    @classmethod
+    def reset(cls) -> None:
+        with cls._lock:
+            cls._platform_url = None
+            cls._api_token = None
+            cls._enabled = False
+            if cls._http_client is not None:
+                try:
+                    cls._http_client.close()
+                except Exception:
+                    pass
+                cls._http_client = None

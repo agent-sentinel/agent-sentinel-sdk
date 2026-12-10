@@ -480,3 +480,92 @@ class TestGuardKillSwitchRunId:
         mock_check.assert_called_once()
         assert mock_check.call_args.kwargs["run_id"] == "run-async-1"
 
+    @pytest.mark.asyncio
+    async def test_async_hard_block_runs_before_human_approval(self) -> None:
+        """Denied async action must fail before requesting human approval."""
+        from agent_sentinel.compliance import HumanApprovalHandler
+
+        PolicyEngine.configure(denied_actions=["denied_async_op"])
+        approval_called = False
+
+        async def _mock_approval(**kwargs):
+            nonlocal approval_called
+            approval_called = True
+
+        @guarded_action(name="denied_async_op", requires_human_approval=True)
+        async def denied_async_op():
+            return "ran"
+
+        with patch.object(HumanApprovalHandler, "_class_request_approval_async", side_effect=_mock_approval):
+            with pytest.raises(PolicyViolationError):
+                await denied_async_op()
+
+        assert approval_called is False
+
+    def test_sync_approval_rejection_logs_to_ledger(self, tmp_path, monkeypatch) -> None:
+        """Rejected sync approval must record a 'rejected' entry in the ledger."""
+        import json
+        from agent_sentinel.compliance import HumanApprovalHandler, ApprovalResponse, ApprovalStatus
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("AGENT_SENTINEL_HOME", raising=False)
+        Ledger.reset()
+
+        rejected_resp = ApprovalResponse(
+            request_id="req-1",
+            status=ApprovalStatus.REJECTED,
+            approver_id="u-1",
+            approver_email="sec@example.com",
+            notes="Too risky",
+        )
+
+        @guarded_action(name="sync_needs_approval", requires_human_approval=True, cost_usd=0.25)
+        def sync_needs_approval():
+            return "ran"
+
+        with patch.object(HumanApprovalHandler, "_class_request_approval_sync", return_value=rejected_resp):
+            with pytest.raises(PolicyViolationError):
+                sync_needs_approval()
+
+        log_path = Ledger.get_log_path()
+        assert log_path is not None and log_path.exists()
+        entries = [json.loads(line) for line in log_path.read_text().splitlines() if line.strip()]
+        assert len(entries) == 1
+        assert entries[0]["action"] == "sync_needs_approval"
+        assert entries[0]["outcome"] == "rejected"
+
+    def test_gateway_mode_records_reservation_id_in_ledger(self, tmp_path, monkeypatch) -> None:
+        """GatewayClient allow decision propagates reservation_id to the ledger entry."""
+        import json
+        from agent_sentinel.policy import GatewayClient
+
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("AGENT_SENTINEL_HOME", raising=False)
+        Ledger.reset()
+
+        GatewayClient.configure(platform_url="https://api.test.com", api_token="tok", enabled=True)
+
+        mock_resp = Mock(
+            status_code=200,
+            json=lambda: {
+                "decision": "allow",
+                "reason_code": "POLICY_ALLOW",
+                "reservation_id": "11111111-2222-3333-4444-555555555555",
+                "decision_token": "tok.sig",
+            },
+        )
+
+        @guarded_action(name="gw_action", cost_usd=0.15)
+        def gw_action(x: int) -> int:
+            return x + 1
+
+        with patch.object(GatewayClient, "_post_json", return_value=mock_resp):
+            assert gw_action(41) == 42
+
+        log_path = Ledger.get_log_path()
+        assert log_path is not None and log_path.exists()
+        entries = [json.loads(line) for line in log_path.read_text().splitlines() if line.strip()]
+        assert len(entries) == 1
+        assert entries[0]["reservation_id"] == "11111111-2222-3333-4444-555555555555"
+
+

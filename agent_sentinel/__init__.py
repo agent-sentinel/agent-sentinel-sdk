@@ -9,6 +9,8 @@ from .errors import (
     PolicyViolationError,
     PolicyNotConfiguredError,
     NoPolicyForWriteError,
+    ValueDeniedError,
+    ActionNotExecuted,
     EvidenceViolationError,
     RemediationPayload,
     ReplayDivergenceError,
@@ -34,7 +36,7 @@ from .cost_backend import (
     FileCostBackend,
     RemoteCostBackend,
 )
-from .policy import PolicyEngine, PolicyConfig
+from .policy import PolicyEngine, PolicyConfig, GatewayClient, GatewayDecision
 from .sync import BackgroundSync, ManualSync, SyncConfig, enable_remote_sync, manual_flush, flush_and_stop, flush
 from ._configure import configure
 from .replay import ReplayMode, ReplayEntry, replay_mode
@@ -121,7 +123,7 @@ from .guardrails import (
 # Import integrations module to make it accessible
 from . import integrations
 
-__version__ = "0.6.1"
+__version__ = "0.6.2"
 __all__ = [
     "guarded_action",
     "AgentSentinelError",
@@ -131,6 +133,8 @@ __all__ = [
     "PolicyViolationError",
     "PolicyNotConfiguredError",
     "NoPolicyForWriteError",
+    "ValueDeniedError",
+    "ActionNotExecuted",
     "EvidenceViolationError",
     "RemediationPayload",
     "EvidenceTracker",

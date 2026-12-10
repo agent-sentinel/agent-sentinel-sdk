@@ -38,7 +38,9 @@ from __future__ import annotations
 
 import pytest
 
+from agent_sentinel.approval import ApprovalClient
 from agent_sentinel.cost import CostTracker
+from agent_sentinel.kill_switch import KillSwitchClient
 from agent_sentinel.policy import PolicyEngine
 
 _SENTINEL_ENV_VARS = (
@@ -65,9 +67,13 @@ def isolate_sentinel_globals(monkeypatch):
     # mode "explicit" (see the module docstring above).
     PolicyEngine._enforcement_mode = "fail_open"
     CostTracker.set_backend(None)
+    ApprovalClient.reset()
+    KillSwitchClient.reset()
 
     yield
 
     PolicyEngine.reset(clear_pin=True)
     PolicyEngine._enforcement_mode = "fail_open"
     CostTracker.set_backend(None)
+    ApprovalClient.reset()
+    KillSwitchClient.reset()

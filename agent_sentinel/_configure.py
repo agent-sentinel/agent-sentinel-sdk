@@ -29,6 +29,8 @@ def configure(
     rate_limits: dict | None = None,
     # Enforcement
     fail_closed: bool | None = None,
+    enable_kill_switch: bool = False,
+    gateway_mode: bool = False,
     # Auto-instrumentation
     auto_instrument: bool = False,
 ) -> None:
@@ -107,11 +109,16 @@ def configure(
     )
 
     # 3. Apply local policy overrides if provided
-    if any(v is not None for v in (run_budget, action_budgets, denied_actions)):
+    if any(
+        v is not None
+        for v in (session_budget, run_budget, action_budgets, denied_actions, rate_limits)
+    ):
         PolicyEngine.configure(
+            session_budget=session_budget,
             run_budget=run_budget,
             action_budgets=action_budgets,
             denied_actions=denied_actions or [],
+            rate_limits=rate_limits,
         )
 
     # 4. Enable remote policy sync (approval rules, deny lists from platform)
@@ -121,6 +128,28 @@ def configure(
         agent_id=agent_id,
         run_id=run_id,
     )
+
+    # 4b. Configure ApprovalClient (and optional KillSwitchClient / GatewayClient)
+    from .approval import ApprovalClient
+    ApprovalClient.configure(
+        platform_url=platform_url,
+        api_token=api_key,
+    )
+
+    if enable_kill_switch:
+        from .kill_switch import KillSwitchClient
+        KillSwitchClient.configure(
+            platform_url=platform_url,
+            api_token=api_key,
+        )
+
+    if gateway_mode:
+        from .policy import GatewayClient
+        GatewayClient.configure(
+            platform_url=platform_url,
+            api_token=api_key,
+            enabled=True,
+        )
 
     # 5. Auto-instrument LLM clients if requested
     if auto_instrument:
@@ -155,13 +184,15 @@ def flush() -> None:
 def _try_auto_instrument() -> None:
     """Best-effort LLM auto-instrumentation — never raises."""
     try:
-        from .integrations import openai as _oi  # noqa: F401
+        from .integrations.llm import instrument_openai
+        instrument_openai()
         logger.debug("OpenAI auto-instrumentation enabled")
     except Exception:
         pass
 
     try:
-        from .integrations import anthropic as _ai  # noqa: F401
+        from .integrations.llm import instrument_anthropic
+        instrument_anthropic()
         logger.debug("Anthropic auto-instrumentation enabled")
     except Exception:
         pass

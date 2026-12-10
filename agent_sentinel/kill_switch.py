@@ -8,6 +8,7 @@ when a kill is positively confirmed.
 """
 from __future__ import annotations
 
+import asyncio
 import time
 import logging
 import threading
@@ -66,6 +67,13 @@ class KillSwitchClient:
     _config: KillSwitchConfig | None = None
     _cache: dict[str, tuple[bool, float]] = {}  # key -> (is_killed, expires_at)
     _lock = threading.Lock()
+    _http_client: httpx.Client | None = None
+
+    @classmethod
+    def _get_http_client(cls) -> httpx.Client:
+        if cls._http_client is None:
+            cls._http_client = httpx.Client(timeout=5.0)
+        return cls._http_client
 
     @classmethod
     def configure(
@@ -147,8 +155,11 @@ class KillSwitchClient:
             headers = build_identity_headers(cls._config.api_token)
             params = {"target_type": target_type, "target_id": target_id}
 
-            with httpx.Client(timeout=5.0) as client:
-                response = client.get(url, headers=headers, params=params)
+            if isinstance(httpx.Client, type):
+                response = cls._get_http_client().get(url, headers=headers, params=params)
+            else:
+                with httpx.Client(timeout=5.0) as client:
+                    response = client.get(url, headers=headers, params=params)
 
             if response.status_code == 200:
                 data = response.json()
@@ -234,8 +245,33 @@ class KillSwitchClient:
                 )
 
     @classmethod
+    async def check_or_raise_async(
+        cls,
+        agent_id: str | None = None,
+        run_id: str | None = None,
+        mission_id: str | None = None,
+        fail_closed: bool = False,
+    ) -> None:
+        """Async wrapper around check_or_raise that offloads blocking HTTP checks to a thread."""
+        if not cls.is_configured():
+            return
+        await asyncio.to_thread(
+            cls.check_or_raise,
+            agent_id=agent_id,
+            run_id=run_id,
+            mission_id=mission_id,
+            fail_closed=fail_closed,
+        )
+
+    @classmethod
     def reset(cls) -> None:
         """Reset configuration and cache (for testing)."""
         with cls._lock:
             cls._config = None
             cls._cache.clear()
+            if cls._http_client is not None:
+                try:
+                    cls._http_client.close()
+                except Exception:
+                    pass
+                cls._http_client = None

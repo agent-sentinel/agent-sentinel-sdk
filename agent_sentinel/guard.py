@@ -30,8 +30,9 @@ from .ledger import Ledger
 from .cost import CostTracker
 from .policy import PolicyEngine
 from .context import ExecutionContext
-from .errors import BudgetExceededError, PolicyViolationError, EvidenceViolationError
+from .errors import ActionNotExecuted, BudgetExceededError, PolicyViolationError, EvidenceViolationError
 from .approval import ApprovalClient
+from .value import call_value, validate_value_declaration
 from .redaction import redact_inputs, ledger_input_capture_enabled
 
 logger = logging.getLogger("agent_sentinel")
@@ -366,6 +367,8 @@ def guarded_action(
     idempotency_ttl_seconds: float | None = None,
     fail_closed: bool | None = None,
     impact: Literal["read", "low", "medium", "high"] = "medium",
+    value_field: str | None = None,
+    currency: str | None = None,
 ):
     """
     Decorator to wrap an agent action (tool call, API request) with
@@ -425,10 +428,25 @@ def guarded_action(
             "read"/"low" proceed with a warning. Declare read-only actions
             with impact="read" or "low" so they keep working without a
             policy loaded.
+        value_field: Dotted path to the amount this action moves, e.g.
+            "amount" or "order.lines.0.total". The first segment names a
+            parameter; an all-digit segment indexes a list, any other a dict
+            key. Must be set together with ``currency``. The amount is sent to
+            the gateway as a plain decimal string, and the action fails closed
+            whatever the enforcement mode: an unreadable amount, an
+            unconfigured or unreachable gateway, or a value deny raises
+            ValueDeniedError (or PolicyViolationError for transport errors).
+        currency: ISO 4217 code (three uppercase letters) of ``value_field``.
+
+    Raises:
+        ValueError: at decoration time when only one of value_field and
+            currency is set, or either is malformed.
 
     Returns:
         Decorated function that records telemetry to local ledger
     """
+    validate_value_declaration(value_field, currency)
+
     def decorator(func: Callable[..., Any]):
         action_name = name or func.__name__
         description = approval_description or f"Execute {action_name}"
@@ -447,6 +465,7 @@ def guarded_action(
                 grounding_rules, risk_level,
                 idempotency_key, idempotency_ttl_seconds,
                 fail_closed, impact,
+                value_field, currency,
                 *args, **kwargs
             )
 
@@ -461,6 +480,7 @@ def guarded_action(
                 grounding_rules, risk_level,
                 idempotency_key, idempotency_ttl_seconds,
                 fail_closed, impact,
+                value_field, currency,
                 *args, **kwargs
             )
 
@@ -478,6 +498,8 @@ def guarded_action(
             "evidence_max_age_seconds": evidence_max_age_seconds,
             "grounding_rules": grounding_rules,
             "impact": impact,
+            "value_field": value_field,
+            "currency": currency,
         }
         return wrapper
 
@@ -505,6 +527,8 @@ async def _execute_async(
     idempotency_ttl_seconds: float | None = None,
     fail_closed: bool | None = None,
     impact: str = "medium",
+    value_field: str | None = None,
+    currency: str | None = None,
     *args,
     **kwargs
 ):
@@ -584,120 +608,53 @@ async def _execute_async(
         set_compliance_metadata,
         clear_compliance_metadata
     )
+    from .policy import GatewayClient
     
     compliance_metadata = ComplianceMetadata()
     approval_response = None
-
-    # Check decorator-level approval (legacy HumanApprovalHandler)
-    if requires_approval:
-        compliance_metadata.requires_human_approval = True
-        compliance_metadata.approval_status = ApprovalStatus.PENDING
-
-        try:
-            approval_response = await HumanApprovalHandler._class_request_approval_async(
-                action_name=action_name,
-                action_description=approval_description,
-                inputs={"args": args, "kwargs": kwargs},
-                cost=cost
-            )
-
-            compliance_metadata.approval_status = approval_response.status
-            compliance_metadata.human_in_the_loop_id = approval_response.approver_id
-            compliance_metadata.human_in_the_loop_email = approval_response.approver_email
-            compliance_metadata.approval_timestamp = approval_response.approved_at
-            compliance_metadata.approval_notes = approval_response.notes
-            _record_approval_intervention(action_name, cost, approval_response, args, kwargs)
-
-            if approval_response.status != ApprovalStatus.APPROVED:
-                logger.warning(f"Action '{action_name}' not approved: {approval_response.status}")
-                status_str = approval_response.status.value if hasattr(approval_response.status, "value") else str(approval_response.status)
-                _safe_log(
-                    action_name, args, kwargs, None,
-                    f"Approval {status_str}: {approval_response.notes or approval_response.status}",
-                    cost, 0.0, "rejected" if status_str == "rejected" else "blocked", tags,
-                    compliance_metadata.to_dict() if compliance_metadata else None,
-                    agent_id, task_id, mission_id, impact=impact,
-                )
-                clear_compliance_metadata()
-                raise PolicyViolationError(
-                    f"Human approval required but status is: {approval_response.status}"
-                )
-
-        except RuntimeError as e:
-            logger.error(f"Human approval required but no handler configured for '{action_name}'")
-            raise PolicyViolationError(str(e))
-
-    # Check platform policy-based approval (ApprovalClient)
-    elif PolicyEngine.requires_approval(action_name, cost=cost, tags=tags, risk_level=risk_level):
-        compliance_metadata.requires_human_approval = True
-        compliance_metadata.approval_status = ApprovalStatus.PENDING
-
-        if not ApprovalClient.is_configured():
-            raise PolicyViolationError(
-                f"Platform policy requires approval for '{action_name}' but ApprovalClient is not configured. "
-                "Call ApprovalClient.configure() with platform_url and api_token."
-            )
-
-        ctx = ExecutionContext.current()
-        platform_resp = await ApprovalClient.request_approval_async(
-            action_name=action_name,
-            action_description=approval_description,
-            agent_id=agent_id or (ctx.agent_id if ctx else None),
-            run_id=getattr(ctx, "run_id", None) if ctx else None,
-            task_id=task_id or (ctx.task_id if ctx else None),
-            mission_id=mission_id or (ctx.mission_id if ctx else None),
-            estimated_cost=cost,
-            timeout_seconds=PolicyEngine.get_approval_timeout(),
-            action_inputs={"args": [str(a) for a in args], "kwargs": {k: str(v) for k, v in kwargs.items()}},
-            context={"tags": tags or [], "risk_level": risk_level},
-        )
-
-        status_str = platform_resp.status.value if hasattr(platform_resp.status, "value") else str(platform_resp.status)
-        try:
-            compliance_metadata.approval_status = ApprovalStatus(status_str)
-        except ValueError:
-            compliance_metadata.approval_status = ApprovalStatus.PENDING
-        compliance_metadata.human_in_the_loop_email = platform_resp.decided_by_email
-        compliance_metadata.approval_timestamp = platform_resp.decided_at
-        compliance_metadata.approval_notes = platform_resp.decision_notes
-
-        approval_response = _PlatformApprovalAdapter(platform_resp)
-        _record_approval_intervention(action_name, cost, approval_response, args, kwargs)
-
-        if status_str != "approved":
-            logger.warning(f"Action '{action_name}' not approved by platform: {platform_resp.status}")
-            outcome = "rejected" if status_str == "rejected" else "blocked"
-            _safe_log(
-                action_name, args, kwargs, None,
-                f"Approval {status_str}: {platform_resp.decision_notes or platform_resp.status}",
-                cost, 0.0, outcome, tags,
-                compliance_metadata.to_dict() if compliance_metadata else None,
-                agent_id, task_id, mission_id, impact=impact,
-            )
-            clear_compliance_metadata()
-            raise PolicyViolationError(
-                f"Platform approval required but status is: {platform_resp.status}"
-            )
-
-    # Set compliance metadata for the action context
-    set_compliance_metadata(compliance_metadata)
+    reservation_id: str | None = None
+    value_reservation_id: str | None = None
 
     # Kill switch check (fail-open by default: only blocks when kill is
     # confirmed; fail_closed also blocks when the check itself cannot be
     # completed — see KillSwitchClient.is_killed).
     from .kill_switch import KillSwitchClient
     if KillSwitchClient.is_configured():
-        KillSwitchClient.check_or_raise(
+        await KillSwitchClient.check_or_raise_async(
             agent_id=agent_id, run_id=ExecutionContext.get_run_id(), mission_id=mission_id,
             fail_closed=PolicyEngine.resolve_enforcement_mode(fail_closed) == "fail_closed",
         )
 
-    # Phase 2: Check policy BEFORE execution (includes evidence requirements from policy)
-    # This may raise BudgetExceededError, PolicyViolationError, or EvidenceViolationError
+    # Phase 2: Hard blocks FIRST — deny lists, budgets, evidence, constraints, groundedness.
+    # These take priority over human approval (no point paging a human for a blocked action).
     try:
-        PolicyEngine.check_and_reserve(
-            action_name, cost, kwargs=kwargs, fail_closed=fail_closed, impact=impact
+        value_claim = (
+            call_value(func, value_field, currency, args, kwargs)[0]
+            if value_field is not None and currency is not None
+            else None
         )
+        # A value-declared action always goes to the gateway: unconfigured,
+        # it fails closed there rather than falling back to the local engine.
+        if GatewayClient.is_configured() or value_claim is not None:
+            gw_decision = await GatewayClient.authorize_async(
+                action_name=action_name,
+                cost_usd=cost,
+                impact=impact,
+                tags=tags,
+                args=args,
+                kwargs=kwargs,
+                agent_id=agent_id,
+                run_id=ExecutionContext.get_run_id(),
+                fail_closed=fail_closed,
+                value=value_claim,
+            )
+            if gw_decision is not None:
+                reservation_id = gw_decision.reservation_id
+                value_reservation_id = gw_decision.value_reservation_id
+        else:
+            PolicyEngine.check_and_reserve(
+                action_name, cost, kwargs=kwargs, fail_closed=fail_closed, impact=impact
+            )
     except EvidenceViolationError as e:
         logger.warning(f"Evidence requirement blocked action '{action_name}': {e}")
         _record_evidence_intervention(action_name, cost, e, args, kwargs)
@@ -705,7 +662,7 @@ async def _execute_async(
             action_name, args, kwargs, None, str(e),
             cost, 0.0, "blocked", tags,
             compliance_metadata.to_dict() if compliance_metadata else None,
-            agent_id, task_id, mission_id, impact=impact,
+            agent_id, task_id, mission_id, impact=impact, value_reservation_id=value_reservation_id, value_settle="release",
         )
         clear_compliance_metadata()
         raise
@@ -716,89 +673,211 @@ async def _execute_async(
             action_name, args, kwargs, None, str(e),
             cost, 0.0, "blocked", tags,
             compliance_metadata.to_dict() if compliance_metadata else None,
-            agent_id, task_id, mission_id, impact=impact,
+            agent_id, task_id, mission_id, impact=impact, value_reservation_id=value_reservation_id, value_settle="release",
         )
         clear_compliance_metadata()
         raise
 
-    # Decorator-level evidence requirement check
-    if requires:
-        from .evidence import EvidenceTracker
-        all_met, missing, stale = EvidenceTracker.check_requirements(requires, evidence_max_age_seconds)
-        if not all_met:
-            error = EvidenceViolationError(
-                message=f"Action '{action_name}' requires prior execution of: {missing + stale}",
-                action_name=action_name,
-                missing_requirements=missing,
-                required_prior_actions=requires,
-                stale_evidence=stale,
-            )
-            _record_evidence_intervention(action_name, cost, error, args, kwargs)
-            _safe_log(
-                action_name, args, kwargs, None, str(error),
-                cost, 0.0, "blocked", tags,
-                compliance_metadata.to_dict() if compliance_metadata else None,
-                agent_id, task_id, mission_id, impact=impact,
-            )
-            clear_compliance_metadata()
-            raise error
+    pre_exec_logged = False
+    try:
+        # Decorator-level evidence requirement check
+        if requires:
+            from .evidence import EvidenceTracker
+            all_met, missing, stale = EvidenceTracker.check_requirements(requires, evidence_max_age_seconds)
+            if not all_met:
+                error = EvidenceViolationError(
+                    message=f"Action '{action_name}' requires prior execution of: {missing + stale}",
+                    action_name=action_name,
+                    missing_requirements=missing,
+                    required_prior_actions=requires,
+                    stale_evidence=stale,
+                )
+                _record_evidence_intervention(action_name, cost, error, args, kwargs)
+                _safe_log(
+                    action_name, args, kwargs, None, str(error),
+                    cost, 0.0, "blocked", tags,
+                    compliance_metadata.to_dict() if compliance_metadata else None,
+                    agent_id, task_id, mission_id, impact=impact, reservation_id=reservation_id, value_reservation_id=value_reservation_id, value_settle="release",
+                )
+                pre_exec_logged = True
+                clear_compliance_metadata()
+                raise error
 
-    # Decorator-level groundedness check
-    if grounding_rules and kwargs:
-        from .evidence import EvidenceTracker
-        grounded, ungrounded_details = EvidenceTracker.check_groundedness(
-            action_kwargs=kwargs,
-            grounding_rules=grounding_rules,
-            max_age_seconds=evidence_max_age_seconds,
-        )
-        if not grounded:
-            field_names = [d["field"] for d in ungrounded_details]
-            error = EvidenceViolationError(
-                message=f"Action '{action_name}' arguments not grounded in evidence: {field_names}",
-                action_name=action_name,
-                argument_violations=[
-                    f"'{d['field']}' value '{d['actual_value']}' not found in {d['expected_source']}"
-                    for d in ungrounded_details
-                ],
-                retry_guidance=f"Ensure these arguments match prior evidence: {field_names}",
+        # Decorator-level groundedness check
+        if grounding_rules and kwargs:
+            from .evidence import EvidenceTracker
+            grounded, ungrounded_details = EvidenceTracker.check_groundedness(
+                action_kwargs=kwargs,
+                grounding_rules=grounding_rules,
+                max_age_seconds=evidence_max_age_seconds,
             )
-            error.remediation.reason_code = "UNGROUNDED_ARGUMENT"
-            _record_evidence_intervention(action_name, cost, error, args, kwargs)
-            _safe_log(
-                action_name, args, kwargs, None, str(error),
-                cost, 0.0, "blocked", tags,
-                compliance_metadata.to_dict() if compliance_metadata else None,
-                agent_id, task_id, mission_id, impact=impact,
-            )
-            clear_compliance_metadata()
-            raise error
+            if not grounded:
+                field_names = [d["field"] for d in ungrounded_details]
+                error = EvidenceViolationError(
+                    message=f"Action '{action_name}' arguments not grounded in evidence: {field_names}",
+                    action_name=action_name,
+                    argument_violations=[
+                        f"'{d['field']}' value '{d['actual_value']}' not found in {d['expected_source']}"
+                        for d in ungrounded_details
+                    ],
+                    retry_guidance=f"Ensure these arguments match prior evidence: {field_names}",
+                )
+                error.remediation.reason_code = "UNGROUNDED_ARGUMENT"
+                _record_evidence_intervention(action_name, cost, error, args, kwargs)
+                _safe_log(
+                    action_name, args, kwargs, None, str(error),
+                    cost, 0.0, "blocked", tags,
+                    compliance_metadata.to_dict() if compliance_metadata else None,
+                    agent_id, task_id, mission_id, impact=impact, reservation_id=reservation_id, value_reservation_id=value_reservation_id, value_settle="release",
+                )
+                pre_exec_logged = True
+                clear_compliance_metadata()
+                raise error
 
-    # Decorator-level argument constraint check
-    if argument_constraints and kwargs:
-        from .constraints import validate_constraints
-        violations = validate_constraints(kwargs, argument_constraints)
-        if violations:
-            error = EvidenceViolationError(
-                message=f"Action '{action_name}' argument constraints violated: {violations}",
+        # Decorator-level argument constraint check
+        if argument_constraints and kwargs:
+            from .constraints import validate_constraints
+            violations = validate_constraints(kwargs, argument_constraints)
+            if violations:
+                error = EvidenceViolationError(
+                    message=f"Action '{action_name}' argument constraints violated: {violations}",
+                    action_name=action_name,
+                    argument_violations=violations,
+                    retry_guidance="Fix the argument values to satisfy constraints",
+                )
+                error.remediation.reason_code = "ARGUMENT_CONSTRAINT_VIOLATED"
+                _record_evidence_intervention(action_name, cost, error, args, kwargs)
+                _safe_log(
+                    action_name, args, kwargs, None, str(error),
+                    cost, 0.0, "blocked", tags,
+                    compliance_metadata.to_dict() if compliance_metadata else None,
+                    agent_id, task_id, mission_id, impact=impact, reservation_id=reservation_id, value_reservation_id=value_reservation_id, value_settle="release",
+                )
+                pre_exec_logged = True
+                clear_compliance_metadata()
+                raise error
+
+        # Check decorator-level approval (legacy HumanApprovalHandler)
+        if requires_approval:
+            compliance_metadata.requires_human_approval = True
+            compliance_metadata.approval_status = ApprovalStatus.PENDING
+
+            try:
+                approval_response = await HumanApprovalHandler._class_request_approval_async(
+                    action_name=action_name,
+                    action_description=approval_description,
+                    inputs={"args": args, "kwargs": kwargs},
+                    cost=cost
+                )
+
+                compliance_metadata.approval_status = approval_response.status
+                compliance_metadata.human_in_the_loop_id = approval_response.approver_id
+                compliance_metadata.human_in_the_loop_email = approval_response.approver_email
+                compliance_metadata.approval_timestamp = approval_response.approved_at
+                compliance_metadata.approval_notes = approval_response.notes
+                _record_approval_intervention(action_name, cost, approval_response, args, kwargs)
+
+                if approval_response.status != ApprovalStatus.APPROVED:
+                    logger.warning(f"Action '{action_name}' not approved: {approval_response.status}")
+                    status_str = approval_response.status.value if hasattr(approval_response.status, "value") else str(approval_response.status)
+                    _safe_log(
+                        action_name, args, kwargs, None,
+                        f"Approval {status_str}: {approval_response.notes or approval_response.status}",
+                        cost, 0.0, "rejected" if status_str == "rejected" else "blocked", tags,
+                        compliance_metadata.to_dict() if compliance_metadata else None,
+                        agent_id, task_id, mission_id, impact=impact, reservation_id=reservation_id, value_reservation_id=value_reservation_id, value_settle="release",
+                    )
+                    pre_exec_logged = True
+                    clear_compliance_metadata()
+                    raise PolicyViolationError(
+                        f"Human approval required but status is: {approval_response.status}"
+                    )
+
+            except RuntimeError as e:
+                logger.error(f"Human approval required but no handler configured for '{action_name}'")
+                raise PolicyViolationError(str(e))
+
+        # Check platform policy-based approval (ApprovalClient) when not already handled by GatewayClient
+        elif not GatewayClient.is_configured() and PolicyEngine.requires_approval(action_name, cost=cost, tags=tags, risk_level=risk_level):
+            compliance_metadata.requires_human_approval = True
+            compliance_metadata.approval_status = ApprovalStatus.PENDING
+
+            if not ApprovalClient.is_configured():
+                raise PolicyViolationError(
+                    f"Platform policy requires approval for '{action_name}' but ApprovalClient is not configured. "
+                    "Call ApprovalClient.configure() with platform_url and api_token."
+                )
+
+            ctx = ExecutionContext.current()
+            platform_resp = await ApprovalClient.request_approval_async(
                 action_name=action_name,
-                argument_violations=violations,
-                retry_guidance="Fix the argument values to satisfy constraints",
+                action_description=approval_description,
+                agent_id=agent_id or (ctx.agent_id if ctx else None),
+                run_id=getattr(ctx, "run_id", None) if ctx else None,
+                task_id=task_id or (ctx.task_id if ctx else None),
+                mission_id=mission_id or (ctx.mission_id if ctx else None),
+                estimated_cost=cost,
+                timeout_seconds=PolicyEngine.get_approval_timeout(),
+                action_inputs={"args": [str(a) for a in args], "kwargs": {k: str(v) for k, v in kwargs.items()}},
+                context={"tags": tags or [], "risk_level": risk_level},
             )
-            error.remediation.reason_code = "ARGUMENT_CONSTRAINT_VIOLATED"
-            _record_evidence_intervention(action_name, cost, error, args, kwargs)
-            _safe_log(
-                action_name, args, kwargs, None, str(error),
-                cost, 0.0, "blocked", tags,
-                compliance_metadata.to_dict() if compliance_metadata else None,
-                agent_id, task_id, mission_id, impact=impact,
-            )
-            clear_compliance_metadata()
-            raise error
+
+            status_str = platform_resp.status.value if hasattr(platform_resp.status, "value") else str(platform_resp.status)
+            try:
+                compliance_metadata.approval_status = ApprovalStatus(status_str)
+            except ValueError:
+                compliance_metadata.approval_status = ApprovalStatus.PENDING
+            compliance_metadata.human_in_the_loop_email = platform_resp.decided_by_email
+            compliance_metadata.approval_timestamp = platform_resp.decided_at
+            compliance_metadata.approval_notes = platform_resp.decision_notes
+
+            approval_response = _PlatformApprovalAdapter(platform_resp)
+            _record_approval_intervention(action_name, cost, approval_response, args, kwargs)
+
+            if status_str != "approved":
+                logger.warning(f"Action '{action_name}' not approved by platform: {platform_resp.status}")
+                outcome = "rejected" if status_str == "rejected" else "blocked"
+                _safe_log(
+                    action_name, args, kwargs, None,
+                    f"Approval {status_str}: {platform_resp.decision_notes or platform_resp.status}",
+                    cost, 0.0, outcome, tags,
+                    compliance_metadata.to_dict() if compliance_metadata else None,
+                    agent_id, task_id, mission_id, impact=impact, reservation_id=reservation_id, value_reservation_id=value_reservation_id, value_settle="release",
+                )
+                pre_exec_logged = True
+                clear_compliance_metadata()
+                raise PolicyViolationError(
+                    f"Platform approval required but status is: {platform_resp.status}"
+                )
+    except BaseException as exc:
+        # Every exit between the gateway allow and the tool running must reach
+        # the ledger: ingest settles the cost and value holds from that entry,
+        # and value holds never expire on the platform. Paths above that log
+        # their own blocked entry set pre_exec_logged so nothing logs twice.
+        if not pre_exec_logged:
+            try:
+                _safe_log(
+                    action_name, args, kwargs, None, f"{type(exc).__name__}: {exc}",
+                    cost, 0.0, "blocked", tags or [],
+                    None, agent_id, task_id, mission_id, impact=impact,
+                    reservation_id=reservation_id,
+                    value_reservation_id=value_reservation_id,
+                    value_settle="release",
+                )
+            except Exception as log_exc:  # telemetry is fail-open: never mask exc
+                logger.error(f"Agent Sentinel Ledger Failed: {log_exc}")
+        raise
+
+    # Set compliance metadata for the action context
+    set_compliance_metadata(compliance_metadata)
 
     start_ns = time.perf_counter_ns()
     outcome = "success"
     error_message = None
     result = None
+    # The value hold stays counted once the function has started: it may have
+    # moved money before it raised. Only ActionNotExecuted releases it.
+    value_settle = "reconcile"
 
     try:
         # Execute the actual async function
@@ -819,6 +898,8 @@ async def _execute_async(
         # Capture the error details
         outcome = "error"
         error_message = f"{type(e).__name__}: {str(e)}"
+        if isinstance(e, ActionNotExecuted):
+            value_settle = "release"
         # Re-raise to preserve user's error handling
         raise
 
@@ -851,6 +932,9 @@ async def _execute_async(
             task_id,
             mission_id,
             impact=impact,
+            reservation_id=reservation_id,
+            value_reservation_id=value_reservation_id,
+            value_settle=value_settle,
         )
 
         # Clear compliance metadata after logging
@@ -878,6 +962,8 @@ def _execute_sync(
     idempotency_ttl_seconds: float | None = None,
     fail_closed: bool | None = None,
     impact: str = "medium",
+    value_field: str | None = None,
+    currency: str | None = None,
     *args,
     **kwargs
 ):
@@ -953,9 +1039,12 @@ def _execute_sync(
         set_compliance_metadata,
         clear_compliance_metadata
     )
+    from .policy import GatewayClient
 
     compliance_metadata = ComplianceMetadata()
     approval_response = None
+    reservation_id: str | None = None
+    value_reservation_id: str | None = None
 
     # Kill switch check (fail-open by default: only blocks when kill is
     # confirmed; fail_closed also blocks when the check itself cannot be
@@ -970,16 +1059,40 @@ def _execute_sync(
     # Hard blocks FIRST — deny lists, budgets, evidence, constraints, groundedness.
     # These take priority over approval (no point approving a blocked action).
     try:
-        PolicyEngine.check_and_reserve(
-            action_name, cost, kwargs=kwargs, fail_closed=fail_closed, impact=impact
+        value_claim = (
+            call_value(func, value_field, currency, args, kwargs)[0]
+            if value_field is not None and currency is not None
+            else None
         )
+        # A value-declared action always goes to the gateway: unconfigured,
+        # it fails closed there rather than falling back to the local engine.
+        if GatewayClient.is_configured() or value_claim is not None:
+            gw_decision = GatewayClient.authorize_sync(
+                action_name=action_name,
+                cost_usd=cost,
+                impact=impact,
+                tags=tags,
+                args=args,
+                kwargs=kwargs,
+                agent_id=agent_id,
+                run_id=ExecutionContext.get_run_id(),
+                fail_closed=fail_closed,
+                value=value_claim,
+            )
+            if gw_decision is not None:
+                reservation_id = gw_decision.reservation_id
+                value_reservation_id = gw_decision.value_reservation_id
+        else:
+            PolicyEngine.check_and_reserve(
+                action_name, cost, kwargs=kwargs, fail_closed=fail_closed, impact=impact
+            )
     except EvidenceViolationError as e:
         logger.warning(f"Evidence requirement blocked action '{action_name}': {e}")
         _record_evidence_intervention(action_name, cost, e, args, kwargs)
         _safe_log(
             action_name, args, kwargs, None, str(e),
             cost, 0.0, "blocked", tags or [],
-            None, agent_id, task_id, mission_id, impact=impact,
+            None, agent_id, task_id, mission_id, impact=impact, value_reservation_id=value_reservation_id, value_settle="release",
         )
         raise
     except (BudgetExceededError, PolicyViolationError) as e:
@@ -988,149 +1101,192 @@ def _execute_sync(
         _safe_log(
             action_name, args, kwargs, None, str(e),
             cost, 0.0, "blocked", tags or [],
-            None, agent_id, task_id, mission_id, impact=impact,
+            None, agent_id, task_id, mission_id, impact=impact, value_reservation_id=value_reservation_id, value_settle="release",
         )
         raise
 
-    # Decorator-level evidence requirement check
-    if requires:
-        from .evidence import EvidenceTracker
-        all_met, missing, stale = EvidenceTracker.check_requirements(requires, evidence_max_age_seconds)
-        if not all_met:
-            error = EvidenceViolationError(
-                message=f"Action '{action_name}' requires prior execution of: {missing + stale}",
-                action_name=action_name,
-                missing_requirements=missing,
-                required_prior_actions=requires,
-                stale_evidence=stale,
-            )
-            _record_evidence_intervention(action_name, cost, error, args, kwargs)
-            _safe_log(
-                action_name, args, kwargs, None, str(error),
-                cost, 0.0, "blocked", tags or [],
-                None, agent_id, task_id, mission_id, impact=impact,
-            )
-            raise error
+    pre_exec_logged = False
+    try:
+        # Decorator-level evidence requirement check
+        if requires:
+            from .evidence import EvidenceTracker
+            all_met, missing, stale = EvidenceTracker.check_requirements(requires, evidence_max_age_seconds)
+            if not all_met:
+                error = EvidenceViolationError(
+                    message=f"Action '{action_name}' requires prior execution of: {missing + stale}",
+                    action_name=action_name,
+                    missing_requirements=missing,
+                    required_prior_actions=requires,
+                    stale_evidence=stale,
+                )
+                _record_evidence_intervention(action_name, cost, error, args, kwargs)
+                _safe_log(
+                    action_name, args, kwargs, None, str(error),
+                    cost, 0.0, "blocked", tags or [],
+                    None, agent_id, task_id, mission_id, impact=impact, reservation_id=reservation_id, value_reservation_id=value_reservation_id, value_settle="release",
+                )
+                pre_exec_logged = True
+                raise error
 
-    # Decorator-level groundedness check
-    if grounding_rules and kwargs:
-        from .evidence import EvidenceTracker
-        grounded, ungrounded_details = EvidenceTracker.check_groundedness(
-            action_kwargs=kwargs,
-            grounding_rules=grounding_rules,
-            max_age_seconds=evidence_max_age_seconds,
-        )
-        if not grounded:
-            field_names = [d["field"] for d in ungrounded_details]
-            error = EvidenceViolationError(
-                message=f"Action '{action_name}' arguments not grounded in evidence: {field_names}",
-                action_name=action_name,
-                argument_violations=[
-                    f"'{d['field']}' value '{d['actual_value']}' not found in {d['expected_source']}"
-                    for d in ungrounded_details
-                ],
-                retry_guidance=f"Ensure these arguments match prior evidence: {field_names}",
+        # Decorator-level groundedness check
+        if grounding_rules and kwargs:
+            from .evidence import EvidenceTracker
+            grounded, ungrounded_details = EvidenceTracker.check_groundedness(
+                action_kwargs=kwargs,
+                grounding_rules=grounding_rules,
+                max_age_seconds=evidence_max_age_seconds,
             )
-            error.remediation.reason_code = "UNGROUNDED_ARGUMENT"
-            _record_evidence_intervention(action_name, cost, error, args, kwargs)
-            _safe_log(
-                action_name, args, kwargs, None, str(error),
-                cost, 0.0, "blocked", tags or [],
-                None, agent_id, task_id, mission_id, impact=impact,
-            )
-            raise error
+            if not grounded:
+                field_names = [d["field"] for d in ungrounded_details]
+                error = EvidenceViolationError(
+                    message=f"Action '{action_name}' arguments not grounded in evidence: {field_names}",
+                    action_name=action_name,
+                    argument_violations=[
+                        f"'{d['field']}' value '{d['actual_value']}' not found in {d['expected_source']}"
+                        for d in ungrounded_details
+                    ],
+                    retry_guidance=f"Ensure these arguments match prior evidence: {field_names}",
+                )
+                error.remediation.reason_code = "UNGROUNDED_ARGUMENT"
+                _record_evidence_intervention(action_name, cost, error, args, kwargs)
+                _safe_log(
+                    action_name, args, kwargs, None, str(error),
+                    cost, 0.0, "blocked", tags or [],
+                    None, agent_id, task_id, mission_id, impact=impact, reservation_id=reservation_id, value_reservation_id=value_reservation_id, value_settle="release",
+                )
+                pre_exec_logged = True
+                raise error
 
-    # Decorator-level argument constraint check
-    if argument_constraints and kwargs:
-        from .constraints import validate_constraints
-        violations = validate_constraints(kwargs, argument_constraints)
-        if violations:
-            error = EvidenceViolationError(
-                message=f"Action '{action_name}' argument constraints violated: {violations}",
-                action_name=action_name,
-                argument_violations=violations,
-                retry_guidance="Fix the argument values to satisfy constraints",
-            )
-            error.remediation.reason_code = "ARGUMENT_CONSTRAINT_VIOLATED"
-            _record_evidence_intervention(action_name, cost, error, args, kwargs)
-            _safe_log(
-                action_name, args, kwargs, None, str(error),
-                cost, 0.0, "blocked", tags,
-                None, agent_id, task_id, mission_id, impact=impact,
-            )
-            raise error
+        # Decorator-level argument constraint check
+        if argument_constraints and kwargs:
+            from .constraints import validate_constraints
+            violations = validate_constraints(kwargs, argument_constraints)
+            if violations:
+                error = EvidenceViolationError(
+                    message=f"Action '{action_name}' argument constraints violated: {violations}",
+                    action_name=action_name,
+                    argument_violations=violations,
+                    retry_guidance="Fix the argument values to satisfy constraints",
+                )
+                error.remediation.reason_code = "ARGUMENT_CONSTRAINT_VIOLATED"
+                _record_evidence_intervention(action_name, cost, error, args, kwargs)
+                _safe_log(
+                    action_name, args, kwargs, None, str(error),
+                    cost, 0.0, "blocked", tags,
+                    None, agent_id, task_id, mission_id, impact=impact, reservation_id=reservation_id, value_reservation_id=value_reservation_id, value_settle="release",
+                )
+                pre_exec_logged = True
+                raise error
 
-    # Approval check — only reached if all hard blocks passed
-    if requires_approval:
-        compliance_metadata.requires_human_approval = True
-        compliance_metadata.approval_status = ApprovalStatus.PENDING
+        # Approval check — only reached if all hard blocks passed
+        if requires_approval:
+            compliance_metadata.requires_human_approval = True
+            compliance_metadata.approval_status = ApprovalStatus.PENDING
 
-        try:
-            approval_response = HumanApprovalHandler._class_request_approval_sync(
-                action_name=action_name,
-                action_description=approval_description,
-                inputs={"args": args, "kwargs": kwargs},
-                cost=cost
-            )
-
-            compliance_metadata.approval_status = approval_response.status
-            compliance_metadata.human_in_the_loop_id = approval_response.approver_id
-            compliance_metadata.human_in_the_loop_email = approval_response.approver_email
-            compliance_metadata.approval_timestamp = approval_response.approved_at
-            compliance_metadata.approval_notes = approval_response.notes
-            _record_approval_intervention(action_name, cost, approval_response, args, kwargs)
-
-            if approval_response.status != ApprovalStatus.APPROVED:
-                logger.warning(f"Action '{action_name}' not approved: {approval_response.status}")
-                raise PolicyViolationError(
-                    f"Human approval required but status is: {approval_response.status}"
+            try:
+                approval_response = HumanApprovalHandler._class_request_approval_sync(
+                    action_name=action_name,
+                    action_description=approval_description,
+                    inputs={"args": args, "kwargs": kwargs},
+                    cost=cost
                 )
 
-        except RuntimeError as e:
-            logger.error(f"Human approval required but no handler configured for '{action_name}'")
-            raise PolicyViolationError(str(e))
+                compliance_metadata.approval_status = approval_response.status
+                compliance_metadata.human_in_the_loop_id = approval_response.approver_id
+                compliance_metadata.human_in_the_loop_email = approval_response.approver_email
+                compliance_metadata.approval_timestamp = approval_response.approved_at
+                compliance_metadata.approval_notes = approval_response.notes
+                _record_approval_intervention(action_name, cost, approval_response, args, kwargs)
 
-    elif PolicyEngine.requires_approval(action_name, cost=cost, tags=tags, risk_level=risk_level):
-        compliance_metadata.requires_human_approval = True
-        compliance_metadata.approval_status = ApprovalStatus.PENDING
+                if approval_response.status != ApprovalStatus.APPROVED:
+                    logger.warning(f"Action '{action_name}' not approved: {approval_response.status}")
+                    status_str = approval_response.status.value if hasattr(approval_response.status, "value") else str(approval_response.status)
+                    _safe_log(
+                        action_name, args, kwargs, None,
+                        f"Approval {status_str}: {approval_response.notes or approval_response.status}",
+                        cost, 0.0, "rejected" if status_str == "rejected" else "blocked", tags,
+                        compliance_metadata.to_dict() if compliance_metadata else None,
+                        agent_id, task_id, mission_id, impact=impact, reservation_id=reservation_id, value_reservation_id=value_reservation_id, value_settle="release",
+                    )
+                    pre_exec_logged = True
+                    clear_compliance_metadata()
+                    raise PolicyViolationError(
+                        f"Human approval required but status is: {approval_response.status}"
+                    )
 
-        if not ApprovalClient.is_configured():
-            raise PolicyViolationError(
-                f"Platform policy requires approval for '{action_name}' but ApprovalClient is not configured. "
-                "Call ApprovalClient.configure() with platform_url and api_token."
-            )
+            except RuntimeError as e:
+                logger.error(f"Human approval required but no handler configured for '{action_name}'")
+                raise PolicyViolationError(str(e))
 
-        ctx = ExecutionContext.current()
-        platform_resp = ApprovalClient.request_approval_sync(
-            action_name=action_name,
-            action_description=approval_description,
-            agent_id=agent_id or (ctx.agent_id if ctx else None),
-            run_id=getattr(ctx, "run_id", None) if ctx else None,
-            task_id=task_id or (ctx.task_id if ctx else None),
-            mission_id=mission_id or (ctx.mission_id if ctx else None),
-            estimated_cost=cost,
-            timeout_seconds=PolicyEngine.get_approval_timeout(),
-            action_inputs={"args": [str(a) for a in args], "kwargs": {k: str(v) for k, v in kwargs.items()}},
-            context={"tags": tags or [], "risk_level": risk_level},
-        )
-
-        status_str = platform_resp.status.value if hasattr(platform_resp.status, "value") else str(platform_resp.status)
-        try:
-            compliance_metadata.approval_status = ApprovalStatus(status_str)
-        except ValueError:
+        elif not GatewayClient.is_configured() and PolicyEngine.requires_approval(action_name, cost=cost, tags=tags, risk_level=risk_level):
+            compliance_metadata.requires_human_approval = True
             compliance_metadata.approval_status = ApprovalStatus.PENDING
-        compliance_metadata.human_in_the_loop_email = platform_resp.decided_by_email
-        compliance_metadata.approval_timestamp = platform_resp.decided_at
-        compliance_metadata.approval_notes = platform_resp.decision_notes
 
-        approval_response = _PlatformApprovalAdapter(platform_resp)
-        _record_approval_intervention(action_name, cost, approval_response, args, kwargs)
+            if not ApprovalClient.is_configured():
+                raise PolicyViolationError(
+                    f"Platform policy requires approval for '{action_name}' but ApprovalClient is not configured. "
+                    "Call ApprovalClient.configure() with platform_url and api_token."
+                )
 
-        if status_str != "approved":
-            logger.warning(f"Action '{action_name}' not approved by platform: {platform_resp.status}")
-            raise PolicyViolationError(
-                f"Platform approval required but status is: {platform_resp.status}"
+            ctx = ExecutionContext.current()
+            platform_resp = ApprovalClient.request_approval_sync(
+                action_name=action_name,
+                action_description=approval_description,
+                agent_id=agent_id or (ctx.agent_id if ctx else None),
+                run_id=getattr(ctx, "run_id", None) if ctx else None,
+                task_id=task_id or (ctx.task_id if ctx else None),
+                mission_id=mission_id or (ctx.mission_id if ctx else None),
+                estimated_cost=cost,
+                timeout_seconds=PolicyEngine.get_approval_timeout(),
+                action_inputs={"args": [str(a) for a in args], "kwargs": {k: str(v) for k, v in kwargs.items()}},
+                context={"tags": tags or [], "risk_level": risk_level},
             )
+
+            status_str = platform_resp.status.value if hasattr(platform_resp.status, "value") else str(platform_resp.status)
+            try:
+                compliance_metadata.approval_status = ApprovalStatus(status_str)
+            except ValueError:
+                compliance_metadata.approval_status = ApprovalStatus.PENDING
+            compliance_metadata.human_in_the_loop_email = platform_resp.decided_by_email
+            compliance_metadata.approval_timestamp = platform_resp.decided_at
+            compliance_metadata.approval_notes = platform_resp.decision_notes
+
+            approval_response = _PlatformApprovalAdapter(platform_resp)
+            _record_approval_intervention(action_name, cost, approval_response, args, kwargs)
+
+            if status_str != "approved":
+                logger.warning(f"Action '{action_name}' not approved by platform: {platform_resp.status}")
+                outcome = "rejected" if status_str == "rejected" else "blocked"
+                _safe_log(
+                    action_name, args, kwargs, None,
+                    f"Approval {status_str}: {platform_resp.decision_notes or platform_resp.status}",
+                    cost, 0.0, outcome, tags,
+                    compliance_metadata.to_dict() if compliance_metadata else None,
+                    agent_id, task_id, mission_id, impact=impact, reservation_id=reservation_id, value_reservation_id=value_reservation_id, value_settle="release",
+                )
+                pre_exec_logged = True
+                clear_compliance_metadata()
+                raise PolicyViolationError(
+                    f"Platform approval required but status is: {platform_resp.status}"
+                )
+    except BaseException as exc:
+        # Every exit between the gateway allow and the tool running must reach
+        # the ledger: ingest settles the cost and value holds from that entry,
+        # and value holds never expire on the platform. Paths above that log
+        # their own blocked entry set pre_exec_logged so nothing logs twice.
+        if not pre_exec_logged:
+            try:
+                _safe_log(
+                    action_name, args, kwargs, None, f"{type(exc).__name__}: {exc}",
+                    cost, 0.0, "blocked", tags or [],
+                    None, agent_id, task_id, mission_id, impact=impact,
+                    reservation_id=reservation_id,
+                    value_reservation_id=value_reservation_id,
+                    value_settle="release",
+                )
+            except Exception as log_exc:  # telemetry is fail-open: never mask exc
+                logger.error(f"Agent Sentinel Ledger Failed: {log_exc}")
+        raise
 
     set_compliance_metadata(compliance_metadata)
 
@@ -1138,6 +1294,9 @@ def _execute_sync(
     outcome = "success"
     error_message = None
     result = None
+    # The value hold stays counted once the function has started: it may have
+    # moved money before it raised. Only ActionNotExecuted releases it.
+    value_settle = "reconcile"
 
     try:
         # Execute the actual sync function
@@ -1158,6 +1317,8 @@ def _execute_sync(
         # Capture the error details
         outcome = "error"
         error_message = f"{type(e).__name__}: {str(e)}"
+        if isinstance(e, ActionNotExecuted):
+            value_settle = "release"
         # Re-raise to preserve user's error handling
         raise
 
@@ -1190,6 +1351,9 @@ def _execute_sync(
             task_id,
             mission_id,
             impact=impact,
+            reservation_id=reservation_id,
+            value_reservation_id=value_reservation_id,
+            value_settle=value_settle,
         )
 
         # Clear compliance metadata after logging
@@ -1212,6 +1376,9 @@ def _safe_log(
     mission_id: str | None = None,
     run_id: str | None = None,
     impact: str = "medium",
+    reservation_id: str | None = None,
+    value_reservation_id: str | None = None,
+    value_settle: str | None = None,
 ):
     """
     Isolate the logging logic to ensure fail-open behavior.
@@ -1248,6 +1415,9 @@ def _safe_log(
             run_id=run_id,
             inputs_redacted=inputs_redacted,
             impact=impact,
+            reservation_id=reservation_id,
+            value_reservation_id=value_reservation_id,
+            value_settle=value_settle,
         )
     except Exception as e:
         # FAIL-OPEN: Log to stderr but never crash the agent
