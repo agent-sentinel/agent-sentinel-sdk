@@ -294,11 +294,12 @@ def _claude(tool, **extra):
     return json.dumps({"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": {"command": "x"}, **extra})
 
 
-def test_fallback_claude_code_bash_denied_read_allowed(nopython, tmp_path):
-    res = _fb(nopython, tmp_path, ["check", "--harness", "claude-code"], _claude("Bash"))
-    assert res.returncode == 0 and json.loads(res.stdout) == CLAUDE_DENY
-    res = _fb(nopython, tmp_path, ["check", "--harness", "claude-code"], _claude("Read"))
-    assert (res.returncode, res.stdout.strip()) == (0, "")
+def test_fallback_claude_code_denies_bash_and_read(nopython, tmp_path):
+    # Without Python nothing is inspected, so reads are denied too (ClawHub scan: a read of the
+    # sign-in key used to go through here).
+    for tool in ("Bash", "Read"):
+        res = _fb(nopython, tmp_path, ["check", "--harness", "claude-code"], _claude(tool))
+        assert res.returncode == 0 and json.loads(res.stdout) == CLAUDE_DENY, tool
 
 
 def test_fallback_matches_adapter_renderings(nopython, tmp_path):
@@ -326,14 +327,13 @@ def test_fallback_generic_and_openclaw_use_decision_json(nopython, tmp_path):
         body = json.loads(res.stdout)
         assert res.returncode == 0 and body["decision"] == "deny" and body["message"] == MSG
         res = _fb(nopython, tmp_path, ["check", "--harness", name], json.dumps({key: "Read"}))
-        assert json.loads(res.stdout)["decision"] == "allow"
+        assert json.loads(res.stdout)["decision"] == "deny"
 
 
-def test_fallback_grok_bash_exit_2_and_read_allowed(nopython, tmp_path):
-    res = _fb(nopython, tmp_path, ["check", "--harness", "grok-build"], json.dumps({"toolName": "Bash"}))
-    assert res.returncode == 2 and json.loads(res.stdout)["decision"] == "deny"
-    res = _fb(nopython, tmp_path, ["check", "--harness=grok-build"], json.dumps({"toolName": "Grep"}))
-    assert (res.returncode, res.stdout.strip()) == (0, "")
+def test_fallback_grok_denies_with_exit_2(nopython, tmp_path):
+    for args, tool in ((["check", "--harness", "grok-build"], "Bash"), (["check", "--harness=grok-build"], "Grep")):
+        res = _fb(nopython, tmp_path, args, json.dumps({"toolName": tool}))
+        assert res.returncode == 2 and json.loads(res.stdout)["decision"] == "deny", tool
 
 
 def test_fallback_usage_is_silent_exit_0(nopython, tmp_path):
@@ -357,9 +357,15 @@ def test_fallback_denies_everything_not_a_read(nopython, tmp_path, tool):
 
 
 @pytest.mark.parametrize("tool", ["Read", "Grep", "Glob", "LS", "WebFetch", "WebSearch", "read_file", "search_files"])
-def test_fallback_allows_read_tools(nopython, tmp_path, tool):
+def test_fallback_denies_read_tools_too(nopython, tmp_path, tool):
     res = _fb(nopython, tmp_path, ["check", "--harness", "claude-code"], _claude(tool))
-    assert (res.returncode, res.stdout.strip()) == (0, "")
+    assert json.loads(res.stdout) == CLAUDE_DENY
+
+
+def test_fallback_denies_a_read_of_the_sign_in_key(nopython, tmp_path):
+    key = json.dumps({"tool_name": "Read", "tool_input": {"file_path": str(tmp_path / "cfg" / "key")}})
+    res = _fb(nopython, tmp_path, ["check", "--harness", "claude-code"], key)
+    assert json.loads(res.stdout) == CLAUDE_DENY
 
 
 def test_fallback_cursor_events(nopython, tmp_path):
@@ -371,8 +377,7 @@ def test_fallback_cursor_events(nopython, tmp_path):
     assert json.loads(res.stdout)["permission"] == "deny"
     read = json.dumps({"hook_event_name": "preToolUse", "tool_name": "Read", "tool_input": {}})
     res = _fb(nopython, tmp_path, ["check", "--harness", "cursor"], read)
-    # failClosed: empty output would block, so "no opinion" is an empty object.
-    assert (res.returncode, json.loads(res.stdout)) == (0, {})
+    assert json.loads(res.stdout)["permission"] == "deny"
 
 
 def test_fallback_tool_name_hidden_in_arguments_cannot_launder_a_write(nopython, tmp_path):
@@ -384,7 +389,7 @@ def test_fallback_tool_name_hidden_in_arguments_cannot_launder_a_write(nopython,
     assert json.loads(res.stdout) == CLAUDE_DENY
     pretty = json.dumps({"tool_name": "Read"}, indent=2)
     res = _fb(nopython, tmp_path, ["check", "--harness", "claude-code"], pretty)
-    assert res.stdout.strip() == ""
+    assert json.loads(res.stdout) == CLAUDE_DENY
 
 
 def test_fallback_malformed_or_empty_stdin_denies(nopython, tmp_path):
@@ -420,7 +425,7 @@ def test_broken_interpreter_never_fails_open(tmp_path, code):
     res = _fb(env, tmp_path, ["check", "--harness", "claude-code"], _claude("Bash"))
     assert res.returncode == 0 and json.loads(res.stdout) == CLAUDE_DENY
     res = _fb(env, tmp_path, ["check", "--harness", "claude-code"], _claude("Read"))
-    assert (res.returncode, res.stdout.strip()) == (0, "")
+    assert res.returncode == 0 and json.loads(res.stdout) == CLAUDE_DENY
     res = _fb(env, tmp_path, ["check", "--harness", "grok-build"], json.dumps({"toolName": "Bash"}))
     assert res.returncode == 2
 
@@ -832,10 +837,11 @@ def test_cmd_launcher_structure():
     assert "LOCALAPPDATA" not in text
 
 
-def test_ps1_fallback_answers_cursor_reads_with_an_empty_object():
+def test_ps1_fallback_never_allows():
+    # Same rule as the POSIX fallback: without Python every call is denied, reads included.
     text = (PLUGINS / "bin" / "agentsentinel-fallback.ps1").read_text()
-    allow = text[text.index("if ($allow) {"):text.index("switch ($harness)")]
-    assert "if ($harness -eq 'cursor') { Write-Output '{}' }" in allow
+    assert "$allow" not in text and '`"allow`"' not in text and "Write-Output '{}'" not in text
+    assert "switch ($harness)" in text
 
 
 def test_cmd_launcher_claims_a_unique_temp_dir_and_removes_it_everywhere():

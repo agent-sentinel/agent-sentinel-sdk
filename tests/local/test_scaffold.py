@@ -71,7 +71,7 @@ def test_sdk_reexports() -> None:
 
 
 def test_version() -> None:
-    assert agentsentinel_local.__version__ == "0.1.0"
+    assert agentsentinel_local.__version__ == "0.1.2"
 
 
 def test_paths_env_overrides(monkeypatch, tmp_path) -> None:

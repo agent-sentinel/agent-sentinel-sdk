@@ -35,6 +35,7 @@ class Segments(list[list[str]]):
 
     unparsed = False
     truncated = False  # hit the segment cap; the rest was not inspected
+    too_deep = False  # eval / sh -c nested past _MAX_DEPTH; the inner command was not inspected
 
 
 def _split(command: str) -> list[str]:
@@ -113,6 +114,9 @@ def _hoist_substitutions(command: str, out: Segments, depth: int) -> str:
         if hoisted == command:
             break
         command = hoisted
+    else:
+        if _SUBST.search(command):
+            out.too_deep = True  # outer substitutions left unread
     return command
 
 
@@ -144,6 +148,7 @@ def _strip_continuations(command: str) -> str:
 
 def _collect(command: str, out: Segments, depth: int) -> None:
     if depth > _MAX_DEPTH:
+        out.too_deep = True  # never silently skip: the caller blocks what it could not read
         return
     if len(out) >= _MAX_SEGMENTS:
         out.truncated = True

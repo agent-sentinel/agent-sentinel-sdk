@@ -123,7 +123,7 @@ from .guardrails import (
 # Import integrations module to make it accessible
 from . import integrations
 
-__version__ = "0.7.0"
+__version__ = "0.7.1"
 __all__ = [
     "guarded_action",
     "AgentSentinelError",

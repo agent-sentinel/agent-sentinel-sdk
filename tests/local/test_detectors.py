@@ -473,9 +473,11 @@ def test_tool_globs_follow_policy_lists() -> None:
     assert effects(detect(ToolCall("x", "mcp__a__delete_database", "mcp", {}), pol)) == {}
 
 
-def test_payment_toggle_off() -> None:
+def test_payment_off_does_not_disable_the_explicit_approve_tools_list() -> None:
+    # To stop holding payments, remove the globs from approve.tools; the built-in does not gate them.
     pol = Pol(approve_builtin=("deploy",))
-    assert effects(detect(ToolCall("x", "mcp__a__refund", "mcp", {}), pol)) == {}
+    assert effects(detect(ToolCall("x", "mcp__a__refund", "mcp", {}), pol)) == {"payment": "approve"}
+    assert effects(detect(ToolCall("x", "mcp__a__refund", "mcp", {}), Pol(approve_tools=()))) == {}
 
 
 def test_custom_deny_tool_glob() -> None:
@@ -887,3 +889,71 @@ def test_truncate_false_positives_allowed(call: ToolCall) -> None:
 )
 def test_truncate_statement_denied(call: ToolCall) -> None:
     assert effects(detect(call, Pol())).get("sql-truncate") == "deny"
+
+
+@pytest.mark.parametrize("depth", range(0, 6))
+def test_nested_eval_within_limit_is_inspected(depth: int) -> None:
+    command = "eval " * depth + "docker volume rm prod_data"
+    assert effects(detect(sh(command, "/proj"), Pol())).get("delete-volume") == "deny"
+
+
+@pytest.mark.parametrize("depth", [6, 7, 12])
+def test_nesting_past_the_limit_is_blocked_not_skipped(depth: int) -> None:
+    # ClawHub scan: past the depth limit the inner command used to vanish, so the call was allowed.
+    for command in (
+        "eval " * depth + "docker volume rm prod_data",
+        "eval " * depth + "ls",  # blocked even when harmless: it could not be read
+        "bash -c " * 1 + "'" + "eval " * depth + "ls'",
+        "rm -rf $(" * depth + "echo /" + ")" * depth,  # the outer layers are the ones left unread
+    ):
+        found = effects(detect(sh(command, "/proj"), Pol()))
+        assert found.get("input-too-nested") == "deny", command
+
+
+def test_deep_substitution_innermost_command_is_still_found() -> None:
+    command = "echo $(" * 8 + "rm -rf /" + ")" * 8
+    assert effects(detect(sh(command, "/proj"), Pol())).get("rm-rf-outside-workdir") == "deny"
+
+
+def test_ordinary_commands_are_not_too_nested() -> None:
+    for command in ("ls -la", "bash -c 'echo hi'", "eval echo hi", "echo $(date)"):
+        assert "input-too-nested" not in effects(detect(sh(command, "/proj"), Pol()))
+
+
+# ClawHub scan (MCP07): explicit deny.tools / approve.tools entries are enforced on their own,
+# whatever the built-in lists say.
+NO_BUILTINS = dataclasses.replace(Pol(), deny_builtin=(), approve_builtin=(), warn_builtin=())
+
+
+@pytest.mark.parametrize(
+    "tool, rule",
+    [
+        ("mcp__infra__delete_volume", "delete-volume"),
+        ("mcp__pg__delete_database", "delete-database"),
+        ("mcp__pg__drop_database", "delete-database"),
+        ("mcp__x__drop_db", "delete-database"),
+        ("mcp__x__wipe", "deny-tool"),
+    ],
+)
+def test_explicit_deny_tools_apply_with_every_builtin_off(tool: str, rule: str) -> None:
+    pol = dataclasses.replace(NO_BUILTINS, deny_tools=("*delete_volume*", "*database*", "*drop_db*", "*wipe*"))
+    call = ToolCall("cursor", tool, "mcp", {})
+    assert effects(detect(call, pol)) == {rule: "deny"}
+
+
+def test_explicit_approve_tools_apply_with_every_builtin_off() -> None:
+    call = ToolCall("cursor", "mcp__stripe__create_refund", "mcp", {})
+    assert effects(detect(call, NO_BUILTINS)) == {"payment": "approve"}
+
+
+def test_explicit_approve_stays_approve_when_payment_is_a_warning() -> None:
+    pol = dataclasses.replace(Pol(), approve_builtin=("deploy",), warn_builtin=("payment",))
+    call = ToolCall("cursor", "mcp__stripe__create_payout", "mcp", {})
+    assert effects(detect(call, pol)) == {"payment": "approve"}
+
+
+def test_explicit_deny_beats_explicit_approve() -> None:
+    pol = dataclasses.replace(NO_BUILTINS, deny_tools=("*refund*",), approve_tools=("*refund*",))
+    call = ToolCall("cursor", "mcp__stripe__create_refund", "mcp", {})
+    found = effects(detect(call, pol))
+    assert found["deny-tool"] == "deny" and found["payment"] == "approve"

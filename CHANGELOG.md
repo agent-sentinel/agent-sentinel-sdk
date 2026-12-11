@@ -5,6 +5,27 @@ All notable changes to AgentSentinel SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.1] - 2026-12-11
+
+Security fixes for the local checks (`agentsentinel-runtime check`) and the
+agent plugins built on them. Upgrade if you use the local tier.
+
+### Fixed
+
+- **Deeply nested shell commands are blocked.** A command wrapped in more than
+  five levels of `eval`, `sh -c` or `$( … )` was not inspected past that depth,
+  so a destructive command inside it could be allowed. It is now blocked by a
+  new always-on rule, `input-too-nested`.
+- **No Python means every call is blocked.** In the agent plugins, when no
+  usable Python 3.9+ is found, reads and web fetches are no longer let through
+  unchecked (which allowed a read of the sign-in key). Every tool call is
+  blocked until Python is installed.
+- **Your own tool lists always apply.** A `deny.tools` or `approve.tools` entry
+  was skipped when a related built-in rule (`delete-volume`, `delete-database`
+  or `payment`) was turned off, and an `approve.tools` match became a warning
+  if `payment` was moved to `warn`. Each list is now enforced on its own: to
+  stop holding a tool for approval, remove its entry from `approve.tools`.
+
 ## [0.7.0] - 2026-12-11
 
 Adds the free, no-account local tier that the AgentSentinel agent plugins run
