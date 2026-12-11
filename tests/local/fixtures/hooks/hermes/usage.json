@@ -1,0 +1,7 @@
+{
+  "usage": {
+    "input_tokens": 900,
+    "output_tokens": 120
+  },
+  "model": "hermes-3"
+}

@@ -2,6 +2,12 @@
 ``agentsentinel-runtime doctor``: prove the runtime's config is safe to run
 and that the API key is not readable from the model's workspace.
 
+This is the hosted-runtime doctor. The free local plugin has its own,
+``agentsentinel-runtime doctor --local [--harness NAME] [--no-latency]``
+(``agentsentinel_local/doctor_local.py``): it proves the policy, state files,
+hook install, spend cap, every enabled rule and the hook latency, with the
+same line contract and exit codes as below, and never imports this package.
+
 Output contract: one line per check, ``PASS <check-id> <message>``,
 ``FAIL <check-id> <message>`` or ``SKIP <check-id> <message>``, on stdout.
 Exit 0 only if no check failed (a SKIP does not fail the run), otherwise 1.

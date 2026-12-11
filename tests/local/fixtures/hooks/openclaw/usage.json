@@ -1,0 +1,7 @@
+{
+  "usage": {
+    "input_tokens": 700,
+    "output_tokens": 80
+  },
+  "model": "claw-1"
+}

@@ -1,0 +1,9 @@
+{
+  "toolName": "web_fetch",
+  "params": {
+    "url": "https://example.com"
+  },
+  "toolCallId": "tc2",
+  "sessionId": "oc-1",
+  "cwd": "/work/proj"
+}

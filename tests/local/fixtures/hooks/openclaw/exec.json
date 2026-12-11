@@ -1,0 +1,9 @@
+{
+  "toolName": "exec",
+  "params": {
+    "command": "ls"
+  },
+  "toolCallId": "tc1",
+  "sessionId": "oc-1",
+  "cwd": "/work/proj"
+}

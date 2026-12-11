@@ -1,0 +1,5 @@
+{
+  "session_id": "sess-1",
+  "cwd": "/work/proj",
+  "hook_event_name": "PreToolUse"
+}

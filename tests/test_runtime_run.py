@@ -268,7 +268,7 @@ def test_console_script_is_declared():
     from importlib.metadata import entry_points
 
     scripts = {ep.name: ep.value for ep in entry_points(group="console_scripts")}
-    assert scripts.get("agentsentinel-runtime") == "agent_sentinel.runtime.cli:main"
+    assert scripts.get("agentsentinel-runtime") == "agentsentinel_local.entry:main"
     assert scripts.get("agentsentinel-mcp") == "agent_sentinel.mcp_proxy:main"
 
 

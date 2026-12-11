@@ -1,0 +1,9 @@
+{
+  "hook_event_name": "PostModelRequest",
+  "session_id": "cx-1",
+  "model": "gpt-5-codex",
+  "token_usage": {
+    "input_tokens": 1200,
+    "output_tokens": 340
+  }
+}

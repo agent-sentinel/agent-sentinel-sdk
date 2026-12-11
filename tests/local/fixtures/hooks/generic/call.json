@@ -1,0 +1,9 @@
+{
+  "harness": "mytool",
+  "tool": "Bash",
+  "args": {
+    "command": "ls"
+  },
+  "session_id": "g-1",
+  "cwd": "/work/proj"
+}

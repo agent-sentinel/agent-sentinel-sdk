@@ -1,0 +1,16 @@
+{
+  "hook_event_name": "preToolUse",
+  "conversation_id": "conv-1",
+  "generation_id": "gen-3",
+  "model": "m",
+  "workspace_roots": [
+    "/work/proj"
+  ],
+  "user_email": "someone@example.com",
+  "transcript_path": "/t/cur.jsonl",
+  "tool_name": "Write",
+  "tool_input": {
+    "file_path": "/work/proj/a.txt",
+    "content": "x"
+  }
+}

@@ -5,6 +5,51 @@ All notable changes to AgentSentinel SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-11
+
+Adds the free, no-account local tier that the AgentSentinel agent plugins run
+on. `agentsentinel-runtime` gains commands that check an agent's tool calls on
+your machine, offline, before they run. Existing SDK code and the existing
+`agentsentinel-runtime` commands keep working unchanged.
+
+### Added
+
+- **Local checks.** `agentsentinel-runtime check --harness <name>` reads one
+  agent hook payload on stdin and answers in that agent's hook format, for
+  Claude Code, Codex, Cursor, Grok Build, Hermes Agent and OpenClaw. It works
+  offline, with no account, using a local policy.
+  - **Default rules.** Blocks common destructive commands (`rm -rf` outside the
+    working folder, `DROP` and `TRUNCATE` statements, deleting Docker volumes,
+    force pushes), asks before deploys and pushes to `main` or `master`, holds
+    money-moving tools over a per-action limit (US$50 by default) and a daily
+    model-spend cap, and blocks reads of the AgentSentinel sign-in key and
+    commands that would turn AgentSentinel off.
+  - **Fails closed.** If the rules cannot run, plain reads and web fetches go
+    ahead and everything else is blocked. A decision is never loosened by a
+    later failure.
+  - **Limits.** The checks guard against a careless or overeager agent, not a
+    malicious one: code that deletes files from inside a language runtime,
+    commands built from variables, and similar indirection are not seen.
+- `agentsentinel-runtime init`, `status`, `ledger`, `usage` and
+  `doctor --local`: set up the local policy, show today's spend and recent
+  decisions, record model usage, and diagnose an install.
+- `agentsentinel-runtime allow-once <id>`: approve one blocked call from your
+  own terminal (agents cannot run it for themselves).
+- `agentsentinel-runtime login` / `logout`: optional sign-in from the terminal
+  (device code), so approvals go to the AgentSentinel console instead.
+- `agentsentinel-runtime telemetry on|off`: anonymous install counts, off by
+  default and asked once.
+- New package `agentsentinel_local` (standard library only), shipped in the
+  same wheel.
+
+### Changed
+
+- The `agentsentinel-runtime` entry point now starts in `agentsentinel_local`
+  so a hook check stays fast; other subcommands are passed to the existing
+  runtime CLI as before.
+- Value-constraint checks and model pricing now share one implementation with
+  the local tier. No behaviour change.
+
 ## [0.6.2] - 2026-12-10
 
 Adds money limits (value authority) for guarded actions, and wires the gateway,

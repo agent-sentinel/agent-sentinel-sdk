@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agentsentinel-sdk"
-version = "0.6.2"
+version = "0.7.0"
 description = "Runtime authority and control for autonomous AI agents"
 readme = "README.md"
 authors = [
@@ -90,7 +90,7 @@ dev = [
 
 [project.scripts]
 agentsentinel-mcp = "agent_sentinel.mcp_proxy:main"
-agentsentinel-runtime = "agent_sentinel.runtime.cli:main"
+agentsentinel-runtime = "agentsentinel_local.entry:main"
 
 [project.urls]
 "Homepage" = "https://agentsentinel.dev"
@@ -101,7 +101,7 @@ agentsentinel-runtime = "agent_sentinel.runtime.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["agent_sentinel*"]
+include = ["agent_sentinel*", "agentsentinel_local*"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
@@ -111,7 +111,7 @@ markers = [
 ]
 
 [tool.coverage.run]
-source = ["agent_sentinel"]
+source = ["agent_sentinel", "agentsentinel_local"]
 branch = true
 omit = [
     "agent_sentinel/integrations/crewai.py",

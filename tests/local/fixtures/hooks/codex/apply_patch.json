@@ -1,0 +1,13 @@
+{
+  "session_id": "cx-1",
+  "cwd": "/work/proj",
+  "hook_event_name": "PreToolUse",
+  "model": "gpt-5-codex",
+  "turn_id": "turn-2",
+  "tool_name": "apply_patch",
+  "tool_use_id": "tu2",
+  "tool_input": {
+    "command": "*** Begin Patch"
+  },
+  "permission_mode": "bypassPermissions"
+}

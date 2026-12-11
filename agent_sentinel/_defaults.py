@@ -1,8 +1,9 @@
 """
 Shared connection defaults for every SDK entry point that talks to the platform.
 
-``DEFAULT_PLATFORM_URL`` is the only place in the package that spells the
-hosted platform host. Everything else resolves its base URL through
+``DEFAULT_PLATFORM_URL`` is defined in ``agentsentinel_local._defaults``, the
+only place in either package that spells the hosted platform host, and is
+re-exported here. Everything else resolves its base URL through
 ``resolve_platform_url`` so callers never have to pass one:
 
     explicit argument > AGENT_SENTINEL_PLATFORM_URL > AGENT_SENTINEL_URL > default
@@ -14,9 +15,9 @@ from __future__ import annotations
 
 import os
 
-from .errors import ConfigurationError
+from agentsentinel_local._defaults import DEFAULT_PLATFORM_URL
 
-DEFAULT_PLATFORM_URL = "https://api.agentsentinel.dev"
+from .errors import ConfigurationError
 
 PLATFORM_URL_ENV_VARS = ("AGENT_SENTINEL_PLATFORM_URL", "AGENT_SENTINEL_URL")
 API_KEY_ENV_VAR = "AGENT_SENTINEL_API_KEY"

@@ -88,19 +88,22 @@ class TestResolveApiToken:
 
 
 def test_host_spelled_only_in_defaults_module():
-    """The hosted platform host lives in exactly one place in the package."""
+    """The hosted platform host lives in exactly one place in the distribution."""
     import pathlib
 
     import agent_sentinel
+    import agentsentinel_local
 
-    pkg = pathlib.Path(agent_sentinel.__file__).parent
     host = DEFAULT_PLATFORM_URL.split("://", 1)[1]
-    hits = sorted(
-        str(p.relative_to(pkg))
-        for p in pkg.rglob("*")
-        if p.suffix in {".py", ".md"} and host in p.read_text(encoding="utf-8")
-    )
-    assert hits == ["_defaults.py"]
+    hits = []
+    for module in (agent_sentinel, agentsentinel_local):
+        pkg = pathlib.Path(module.__file__).parent
+        hits += sorted(
+            f"{pkg.name}/{p.relative_to(pkg)}"
+            for p in pkg.rglob("*")
+            if p.suffix in {".py", ".md"} and host in p.read_text(encoding="utf-8")
+        )
+    assert hits == ["agentsentinel_local/_defaults.py"]
 
 
 def test_mcp_proxy_uses_shared_default():

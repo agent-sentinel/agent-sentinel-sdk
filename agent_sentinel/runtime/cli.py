@@ -30,6 +30,10 @@ if TYPE_CHECKING:
 
 PROG = "agentsentinel-runtime"
 
+_LOCAL_COMMANDS = frozenset(
+    {"check", "usage", "init", "ledger", "telemetry", "login", "logout", "status", "allow-once"}
+)
+
 USAGE_ERROR = f"{PROG}: unusable arguments; run '{PROG} --help'"
 
 ENV_KEY_WARNING = (
@@ -102,6 +106,18 @@ def _parser() -> argparse.ArgumentParser:
                 action="store_true",
                 help="skip the upstream-reachable check (no network)",
             )
+    for name, help_text in (
+        ("check", "evaluate one agent hook payload from stdin (--harness NAME)"),
+        ("usage", "record token spend from an agent usage hook (--harness NAME)"),
+        ("init", "write the local policy and machine state"),
+        ("allow-once", "approve one blocked call, from your own terminal"),
+        ("ledger", "show the local decision ledger"),
+        ("telemetry", "show or change anonymous install counts"),
+        ("status", "show today's spend and policy"),
+        ("login", "sign in to AgentSentinel"),
+        ("logout", "sign out of AgentSentinel"),
+    ):
+        commands.add_parser(name, help=help_text, add_help=False)
     return parser
 
 
@@ -120,6 +136,11 @@ def _run(cfg: RuntimeConfig) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     """Console entry point. Unusable arguments exit 2 (argparse)."""
+    tokens = sys.argv[1:] if argv is None else argv
+    if tokens and tokens[0] in _LOCAL_COMMANDS:
+        from agentsentinel_local import cli as local_cli
+
+        return local_cli.main(list(tokens))
     args = _parser().parse_args(argv)
     try:
         from . import config as runtime_config

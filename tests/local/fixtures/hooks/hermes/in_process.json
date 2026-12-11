@@ -1,0 +1,8 @@
+{
+  "tool_name": "Bash",
+  "args": {
+    "command": "ls"
+  },
+  "task_id": "task-1",
+  "session_id": "hm-1"
+}

@@ -1,0 +1,14 @@
+{
+  "hook_event_name": "beforeShellExecution",
+  "conversation_id": "conv-1",
+  "generation_id": "gen-1",
+  "model": "m",
+  "workspace_roots": [
+    "/work/proj"
+  ],
+  "user_email": "someone@example.com",
+  "transcript_path": "/t/cur.jsonl",
+  "command": "rm -rf build",
+  "cwd": "/work/proj",
+  "sandbox": false
+}

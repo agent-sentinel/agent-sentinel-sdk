@@ -1,0 +1,10 @@
+{
+  "hookEventName": "PreToolUse",
+  "sessionId": "gk-1",
+  "cwd": "/work/proj",
+  "workspaceRoot": "/work/proj",
+  "toolName": "Bash",
+  "toolInput": {
+    "command": "npm test"
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "session_id": "sess-1",
+  "cwd": "/work/proj",
+  "permission_mode": "default",
+  "hook_event_name": "PreToolUse",
+  "tool_name": "mcp__stripe__create_charge",
+  "tool_input": {
+    "amount": 500
+  },
+  "tool_use_id": "tu3"
+}

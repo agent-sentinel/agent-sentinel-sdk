@@ -1,0 +1,12 @@
+{
+  "session_id": "sess-1",
+  "cwd": "/work/proj",
+  "permission_mode": "bypassPermissions",
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Write",
+  "tool_input": {
+    "file_path": "/work/proj/a.txt",
+    "content": "x"
+  },
+  "tool_use_id": "tu2"
+}

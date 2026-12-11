@@ -77,3 +77,13 @@ def isolate_sentinel_globals(monkeypatch):
     CostTracker.set_backend(None)
     ApprovalClient.reset()
     KillSwitchClient.reset()
+
+
+@pytest.fixture
+def at_terminal(monkeypatch):
+    """A person at an interactive terminal, not under an agent process: the gate for
+    ``logout`` and ``telemetry on|off`` (and ``allow-once``) passes (R61)."""
+    from agentsentinel_local import cli
+
+    monkeypatch.setattr(cli, "_is_interactive", lambda: True)
+    monkeypatch.setattr(cli, "_ancestors", lambda pid: set())

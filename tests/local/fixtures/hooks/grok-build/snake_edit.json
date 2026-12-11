@@ -1,0 +1,9 @@
+{
+  "hook_event_name": "PreToolUse",
+  "session_id": "gk-2",
+  "cwd": "/work/proj",
+  "tool_name": "Edit",
+  "tool_input": {
+    "file_path": "/work/proj/a.py"
+  }
+}
