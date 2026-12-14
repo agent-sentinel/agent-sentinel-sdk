@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agentsentinel-sdk"
-version = "0.7.1"
+version = "0.8.0"
 description = "Runtime authority and control for autonomous AI agents"
 readme = "README.md"
 authors = [
@@ -33,7 +33,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Users can install 'agent-sentinel[remote]' if they want to sync to the platform
+# Users can install 'agentsentinel-sdk[remote]' if they want to sync to the platform
 remote = [
     "httpx>=0.28.0",  # Async HTTP client for sending logs to Platform
 ]
@@ -52,6 +52,21 @@ langchain = [
 crewai = [
     "crewai>=0.1.0",
 ]
+pydantic-ai = [
+    "pydantic-ai-slim>=1.0.0",
+]
+llama-index = [
+    "llama-index-core>=0.12.0",
+]
+google-adk = [
+    "google-adk>=1.0.0,<2",
+]
+livekit-agents = [
+    "livekit-agents>=1.9,<2",
+]
+pipecat = [
+    "pipecat-ai>=0.0.101",
+]
 llm = [
     "openai>=1.0.0",  # OpenAI and Grok (xAI uses OpenAI-compatible API)
     "anthropic>=0.18.0",  # Anthropic Claude
@@ -66,6 +81,9 @@ integrations = [
     "openai>=1.0.0",
     "anthropic>=0.18.0",
     "google-generativeai>=0.3.0",
+    "pydantic-ai-slim>=1.0.0",
+    "llama-index-core>=0.12.0",
+    "google-adk>=1.0.0,<2",
 ]
 
 # All optional dependencies
@@ -77,6 +95,9 @@ all = [
     "openai>=1.0.0",
     "anthropic>=0.18.0",
     "google-generativeai>=0.3.0",
+    "pydantic-ai-slim>=1.0.0",
+    "llama-index-core>=0.12.0",
+    "google-adk>=1.0.0,<2",
 ]
 
 dev = [
@@ -86,6 +107,9 @@ dev = [
     "ruff>=0.1.0",  # Modern replacement for black, isort, flake8
     "mypy>=1.0.0",  # Type checking
     "httpx>=0.24.0",  # Include in dev for testing remote sync
+    "pydantic-ai-slim>=1.0.0",  # adapter contract suite
+    "llama-index-core>=0.12.0",
+    "google-adk>=1.0.0,<2",
 ]
 
 [project.scripts]
@@ -165,4 +189,19 @@ dev = [
     "pytest-asyncio>=0.21.0",
     "pytest-cov>=4.0.0",
     "httpx>=0.24.0",
+]
+
+[tool.uv]
+# livekit-agents 1.9+ needs openai>=3.19 and opentelemetry-sdk compatible with
+# the platform's 1.45; crewai caps openai below 1.84 and every installable
+# pipecat-ai needs openai<3. These extras are never installed together.
+conflicts = [
+    [{ extra = "livekit-agents" }, { extra = "pipecat" }],
+    [{ extra = "livekit-agents" }, { extra = "crewai" }],
+    [{ extra = "livekit-agents" }, { extra = "all" }],
+    [{ extra = "livekit-agents" }, { extra = "integrations" }],
+    [{ extra = "pipecat" }, { extra = "dev" }],
+    [{ extra = "pipecat" }, { extra = "all" }],
+    [{ extra = "pipecat" }, { extra = "integrations" }],
+    [{ extra = "pipecat" }, { extra = "llama-index" }],
 ]

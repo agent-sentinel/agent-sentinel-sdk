@@ -30,9 +30,10 @@ from .ledger import Ledger
 from .cost import CostTracker
 from .policy import PolicyEngine
 from .context import ExecutionContext
-from .errors import ActionNotExecuted, BudgetExceededError, PolicyViolationError, EvidenceViolationError
-from .approval import ApprovalClient
+from .errors import ActionNotExecuted, ApprovalPendingError, BudgetExceededError, PolicyViolationError, EvidenceViolationError
+from .approval import ApprovalClient, _WAIT_FOR_APPROVAL, waits_for_approval
 from .value import call_value, validate_value_declaration
+from .evidence_reporting import grounded_args, judgment_inputs, report_evidence_async, report_evidence_sync
 from .redaction import redact_inputs, ledger_input_capture_enabled
 
 logger = logging.getLogger("agent_sentinel")
@@ -369,6 +370,7 @@ def guarded_action(
     impact: Literal["read", "low", "medium", "high"] = "medium",
     value_field: str | None = None,
     currency: str | None = None,
+    wait_for_approval: bool = True,
 ):
     """
     Decorator to wrap an agent action (tool call, API request) with
@@ -437,6 +439,13 @@ def guarded_action(
             unconfigured or unreachable gateway, or a value deny raises
             ValueDeniedError (or PolicyViolationError for transport errors).
         currency: ISO 4217 code (three uppercase letters) of ``value_field``.
+        wait_for_approval: When True (default), an action that needs human
+            approval blocks until a decision or timeout. When False the
+            approval request is still created, but the call does not wait:
+            it raises ApprovalPendingError carrying the approval request id
+            (or none when no request exists). Timeouts, rejections, expiries
+            and redeem failures raise as before. For callers that must answer
+            at once, such as voice agents.
 
     Raises:
         ValueError: at decoration time when only one of value_field and
@@ -456,33 +465,43 @@ def guarded_action(
 
         @functools.wraps(func)
         async def async_wrapper(*args, **kwargs):
-            return await _execute_async(
-                func, action_name, cost_usd, tags,
-                requires_human_approval, description,
-                agent_id, task_id, mission_id,
-                produces_evidence, is_commit, requires,
-                argument_constraints, evidence_max_age_seconds,
-                grounding_rules, risk_level,
-                idempotency_key, idempotency_ttl_seconds,
-                fail_closed, impact,
-                value_field, currency,
-                *args, **kwargs
-            )
+            token = None if wait_for_approval else _WAIT_FOR_APPROVAL.set(False)
+            try:
+                return await _execute_async(
+                    func, action_name, cost_usd, tags,
+                    requires_human_approval, description,
+                    agent_id, task_id, mission_id,
+                    produces_evidence, is_commit, requires,
+                    argument_constraints, evidence_max_age_seconds,
+                    grounding_rules, risk_level,
+                    idempotency_key, idempotency_ttl_seconds,
+                    fail_closed, impact,
+                    value_field, currency,
+                    *args, **kwargs
+                )
+            finally:
+                if token is not None:
+                    _WAIT_FOR_APPROVAL.reset(token)
 
         @functools.wraps(func)
         def sync_wrapper(*args, **kwargs):
-            return _execute_sync(
-                func, action_name, cost_usd, tags,
-                requires_human_approval, description,
-                agent_id, task_id, mission_id,
-                produces_evidence, is_commit, requires,
-                argument_constraints, evidence_max_age_seconds,
-                grounding_rules, risk_level,
-                idempotency_key, idempotency_ttl_seconds,
-                fail_closed, impact,
-                value_field, currency,
-                *args, **kwargs
-            )
+            token = None if wait_for_approval else _WAIT_FOR_APPROVAL.set(False)
+            try:
+                return _execute_sync(
+                    func, action_name, cost_usd, tags,
+                    requires_human_approval, description,
+                    agent_id, task_id, mission_id,
+                    produces_evidence, is_commit, requires,
+                    argument_constraints, evidence_max_age_seconds,
+                    grounding_rules, risk_level,
+                    idempotency_key, idempotency_ttl_seconds,
+                    fail_closed, impact,
+                    value_field, currency,
+                    *args, **kwargs
+                )
+            finally:
+                if token is not None:
+                    _WAIT_FOR_APPROVAL.reset(token)
 
         wrapper = async_wrapper if is_async else sync_wrapper
         # Tag for discovery by sentinel_tool and auto_register_tools
@@ -614,6 +633,7 @@ async def _execute_async(
     approval_response = None
     reservation_id: str | None = None
     value_reservation_id: str | None = None
+    decision_id: str | None = None
 
     # Kill switch check (fail-open by default: only blocks when kill is
     # confirmed; fail_closed also blocks when the check itself cannot be
@@ -647,10 +667,13 @@ async def _execute_async(
                 run_id=ExecutionContext.get_run_id(),
                 fail_closed=fail_closed,
                 value=value_claim,
+                grounded_args=grounded_args(action_name, func, args, kwargs),
+                judgment_inputs=judgment_inputs(action_name, func, args, kwargs),
             )
             if gw_decision is not None:
                 reservation_id = gw_decision.reservation_id
                 value_reservation_id = gw_decision.value_reservation_id
+                decision_id = gw_decision.decision_id
         else:
             PolicyEngine.check_and_reserve(
                 action_name, cost, kwargs=kwargs, fail_closed=fail_closed, impact=impact
@@ -759,6 +782,16 @@ async def _execute_async(
 
         # Check decorator-level approval (legacy HumanApprovalHandler)
         if requires_approval:
+            if not waits_for_approval():
+                # This path asks a HumanApprovalHandler in-process and creates
+                # no approval request an approver could see, so there is
+                # nothing to hold on. Deny rather than imply a pending request.
+                raise PolicyViolationError(
+                    f"Human approval for '{action_name}' cannot be awaited in this mode",
+                    policy_rule="requires_human_approval",
+                    action_name=action_name,
+                    reason_code="APPROVAL_NOT_AWAITABLE",
+                )
             compliance_metadata.requires_human_approval = True
             compliance_metadata.approval_status = ApprovalStatus.PENDING
 
@@ -878,10 +911,17 @@ async def _execute_async(
     # The value hold stays counted once the function has started: it may have
     # moved money before it raised. Only ActionNotExecuted releases it.
     value_settle = "reconcile"
+    # C2: unknown until the function returns (it may have reached the
+    # provider before raising); only ActionNotExecuted says it never did.
+    provider_called: bool | None = None
+    execution_status = "unknown"
 
     try:
         # Execute the actual async function
         result = await func(*args, **kwargs)
+        provider_called, execution_status = True, "succeeded"
+        # C6b: report lookup evidence to the gateway before the caller sees the result.
+        await report_evidence_async(action_name, func, args, kwargs, result, agent_id)
         # Phase 7 A3: Store successful result in idempotency cache for future replays.
         if _idem_key is not None:
             from .guardrails.idempotency import DEFAULT_IDEMPOTENCY_CACHE
@@ -900,6 +940,7 @@ async def _execute_async(
         error_message = f"{type(e).__name__}: {str(e)}"
         if isinstance(e, ActionNotExecuted):
             value_settle = "release"
+            provider_called, execution_status = False, "not_executed"
         # Re-raise to preserve user's error handling
         raise
 
@@ -935,6 +976,7 @@ async def _execute_async(
             reservation_id=reservation_id,
             value_reservation_id=value_reservation_id,
             value_settle=value_settle,
+            execution=_execution_report(provider_called, execution_status, decision_id),
         )
 
         # Clear compliance metadata after logging
@@ -1045,6 +1087,7 @@ def _execute_sync(
     approval_response = None
     reservation_id: str | None = None
     value_reservation_id: str | None = None
+    decision_id: str | None = None
 
     # Kill switch check (fail-open by default: only blocks when kill is
     # confirmed; fail_closed also blocks when the check itself cannot be
@@ -1078,10 +1121,13 @@ def _execute_sync(
                 run_id=ExecutionContext.get_run_id(),
                 fail_closed=fail_closed,
                 value=value_claim,
+                grounded_args=grounded_args(action_name, func, args, kwargs),
+                judgment_inputs=judgment_inputs(action_name, func, args, kwargs),
             )
             if gw_decision is not None:
                 reservation_id = gw_decision.reservation_id
                 value_reservation_id = gw_decision.value_reservation_id
+                decision_id = gw_decision.decision_id
         else:
             PolicyEngine.check_and_reserve(
                 action_name, cost, kwargs=kwargs, fail_closed=fail_closed, impact=impact
@@ -1180,6 +1226,16 @@ def _execute_sync(
 
         # Approval check — only reached if all hard blocks passed
         if requires_approval:
+            if not waits_for_approval():
+                # This path asks a HumanApprovalHandler in-process and creates
+                # no approval request an approver could see, so there is
+                # nothing to hold on. Deny rather than imply a pending request.
+                raise PolicyViolationError(
+                    f"Human approval for '{action_name}' cannot be awaited in this mode",
+                    policy_rule="requires_human_approval",
+                    action_name=action_name,
+                    reason_code="APPROVAL_NOT_AWAITABLE",
+                )
             compliance_metadata.requires_human_approval = True
             compliance_metadata.approval_status = ApprovalStatus.PENDING
 
@@ -1297,10 +1353,17 @@ def _execute_sync(
     # The value hold stays counted once the function has started: it may have
     # moved money before it raised. Only ActionNotExecuted releases it.
     value_settle = "reconcile"
+    # C2: unknown until the function returns (it may have reached the
+    # provider before raising); only ActionNotExecuted says it never did.
+    provider_called: bool | None = None
+    execution_status = "unknown"
 
     try:
         # Execute the actual sync function
         result = func(*args, **kwargs)
+        provider_called, execution_status = True, "succeeded"
+        # C6b: report lookup evidence to the gateway before the caller sees the result.
+        report_evidence_sync(action_name, func, args, kwargs, result, agent_id)
         # Phase 7 A3: Store successful result in idempotency cache for future replays.
         if _idem_key is not None:
             from .guardrails.idempotency import DEFAULT_IDEMPOTENCY_CACHE
@@ -1319,6 +1382,7 @@ def _execute_sync(
         error_message = f"{type(e).__name__}: {str(e)}"
         if isinstance(e, ActionNotExecuted):
             value_settle = "release"
+            provider_called, execution_status = False, "not_executed"
         # Re-raise to preserve user's error handling
         raise
 
@@ -1354,10 +1418,26 @@ def _execute_sync(
             reservation_id=reservation_id,
             value_reservation_id=value_reservation_id,
             value_settle=value_settle,
+            execution=_execution_report(provider_called, execution_status, decision_id),
         )
 
         # Clear compliance metadata after logging
         clear_compliance_metadata()
+
+
+def _execution_report(provider_called: bool | None, execution_status: str, decision_id: str | None) -> dict:
+    """The entry's execution report (C2): whether the provider was called, as this caller saw it.
+
+    The SDK cannot see the provider's response id, so provider_result_ref is
+    None. The platform stores it with source "caller" whatever is sent.
+    """
+    return {
+        "provider_called": provider_called,
+        "execution_status": execution_status,
+        "provider_result_ref": None,
+        "source": "caller",
+        "decision_id": decision_id,
+    }
 
 
 def _safe_log(
@@ -1379,6 +1459,7 @@ def _safe_log(
     reservation_id: str | None = None,
     value_reservation_id: str | None = None,
     value_settle: str | None = None,
+    execution: dict | None = None,
 ):
     """
     Isolate the logging logic to ensure fail-open behavior.
@@ -1418,6 +1499,7 @@ def _safe_log(
             reservation_id=reservation_id,
             value_reservation_id=value_reservation_id,
             value_settle=value_settle,
+            execution=execution,
         )
     except Exception as e:
         # FAIL-OPEN: Log to stderr but never crash the agent

@@ -114,6 +114,8 @@ class PolicyConfig:
     # Actions a platform value rule covers ("*" = every action). Value rules
     # are enforced only by the gateway, so the local engine denies these.
     value_ruled_actions: list[str] = field(default_factory=list)
+    # Action -> argument paths a platform judgment rule asks a model about.
+    judged_arguments: dict[str, list[str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -1045,10 +1047,20 @@ class PolicyEngine:
                 for action, constraints in policy["argument_constraints"].items():
                     cls._config.argument_constraints[action] = constraints
 
-            # Merge grounding rules (per-action, last policy wins)
+            # Merge grounding rules per action and field (the platform checks every
+            # covering policy; a later policy wins only for a field both rule)
             if policy.get("grounding_rules"):
                 for action, rules in policy["grounding_rules"].items():
-                    cls._config.grounding_rules[action] = rules
+                    cls._config.grounding_rules.setdefault(action, {}).update(rules or {})
+            judged = policy.get("judged_arguments")
+            if isinstance(judged, dict):
+                for action, paths in judged.items():
+                    if not isinstance(paths, list):
+                        continue
+                    merged = cls._config.judged_arguments.setdefault(action, [])
+                    for path in list(paths or []):
+                        if isinstance(path, str) and path not in merged:
+                            merged.append(path)
     
     @classmethod
     def _start_background_sync(cls) -> None:
@@ -1624,6 +1636,58 @@ class PolicyEngine:
         cls._initialized = config is not None
 
     @classmethod
+    def evidence_sources(cls) -> dict[str, list[str]]:
+        """Lookup actions whose results the platform needs as evidence.
+
+        Maps each source action (named by ``evidence_requirements`` or a
+        grounding rule) to the evidence field keys to report: result paths as
+        written, and ``kwargs:<field>`` for rules with ``source_from: kwargs``.
+        A source named only as a prerequisite maps to ``[]``: the lookup is
+        still reported, with no fields.
+        """
+        config = cls._config
+        sources: dict[str, list[str]] = {}
+        if config is None:
+            return sources
+        for required in list(config.evidence_requirements.values()):
+            for source in list(required or []):
+                sources.setdefault(source, [])
+        for rules in list(config.grounding_rules.values()):
+            for rule in list((rules or {}).values()):
+                if not isinstance(rule, dict) or not rule.get("source_action") or not rule.get("source_field"):
+                    continue
+                prefix = "kwargs:" if rule.get("source_from") == "kwargs" else ""
+                key = prefix + rule["source_field"]
+                keys = sources.setdefault(rule["source_action"], [])
+                if key not in keys:
+                    keys.append(key)
+        return sources
+
+    @classmethod
+    def grounded_fields(cls) -> dict[str, list[str]]:
+        """Commit action -> the argument names its grounding rules check."""
+        config = cls._config
+        if config is None:
+            return {}
+        return {
+            action: list(rules)
+            for action, rules in list(config.grounding_rules.items())
+            if rules
+        }
+
+    @classmethod
+    def judged_arguments(cls) -> dict[str, list[str]]:
+        """Action -> the argument paths a judgment rule reads (union across policies)."""
+        config = cls._config
+        if config is None:
+            return {}
+        return {
+            action: list(paths)
+            for action, paths in list(config.judged_arguments.items())
+            if paths
+        }
+
+    @classmethod
     def get_config(cls) -> PolicyConfig | None:
         """
         Get current policy configuration.
@@ -1755,6 +1819,9 @@ class GatewayDecision:
     limit: str | None = None
     headroom: str | None = None
     next_step: str | None = None
+    missing: list[str] = field(default_factory=list)
+    # The signed decision row's ID, reported back as execution.decision_id.
+    decision_id: str | None = None
 
     @classmethod
     def from_response(cls, data: dict, approval_request_id: str | None = None) -> GatewayDecision:
@@ -1779,6 +1846,8 @@ class GatewayDecision:
             limit=_str("limit"),
             headroom=_str("headroom"),
             next_step=_str("next_step"),
+            missing=[str(item) for item in data["missing"]] if isinstance(data.get("missing"), list) else [],
+            decision_id=_str("decision_id"),
         )
 
 
@@ -1812,6 +1881,10 @@ def _value_unreachable_error(action_name: str, why: str, currency: str | None) -
         action_name=action_name,
         currency=currency,
     )
+
+
+# Evidence is reported before the lookup returns, so it gets a short timeout.
+EVIDENCE_TIMEOUT_SECONDS = 3.0
 
 
 class GatewayClient:
@@ -1875,10 +1948,12 @@ class GatewayClient:
         return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     @classmethod
-    def _post_json(cls, url: str, headers: dict, payload: dict | None = None):
+    def _post_json(cls, url: str, headers: dict, payload: dict | None = None, timeout: float | None = None):
         if isinstance(httpx.Client, type):
+            if timeout is not None:
+                return cls._get_http_client().post(url, headers=headers, json=payload, timeout=timeout)
             return cls._get_http_client().post(url, headers=headers, json=payload)
-        with httpx.Client(timeout=10.0) as client:
+        with httpx.Client(timeout=timeout or 10.0) as client:
             return client.post(url, headers=headers, json=payload)
 
     @classmethod
@@ -1894,6 +1969,8 @@ class GatewayClient:
         run_id: str | None = None,
         fail_closed: bool | None = None,
         value: dict[str, Any] | None = None,
+        grounded_args: dict[str, Any] | None = None,
+        judgment_inputs: dict[str, str] | None = None,
     ) -> GatewayDecision | None:
         """Authorize one call at the gateway.
 
@@ -1936,6 +2013,10 @@ class GatewayClient:
             payload["run_id"] = run_id
         if value_declared:
             payload["value"] = value
+        if grounded_args:
+            payload["grounded_args"] = grounded_args
+        if judgment_inputs:
+            payload["judgment_inputs"] = judgment_inputs
 
         try:
             response = cls._post_json(url, headers=headers, payload=payload)
@@ -1982,6 +2063,16 @@ class GatewayClient:
 
             if not ApprovalClient.is_configured():
                 ApprovalClient.configure(platform_url=cls._platform_url, api_token=cls._api_token)
+
+            from .approval import waits_for_approval
+            from .errors import ApprovalPendingError
+
+            if not waits_for_approval():
+                raise ApprovalPendingError(
+                    f"Gateway approval requested for '{action_name}'; not waiting for a decision",
+                    action_name=action_name,
+                    approval_request_id=str(gw.approval_request_id),
+                )
 
             timeout = PolicyEngine.get_approval_timeout()
             poll_interval = ApprovalClient._config.poll_interval if ApprovalClient._config else 5.0
@@ -2077,6 +2168,8 @@ class GatewayClient:
         run_id: str | None = None,
         fail_closed: bool | None = None,
         value: dict[str, Any] | None = None,
+        grounded_args: dict[str, Any] | None = None,
+        judgment_inputs: dict[str, str] | None = None,
     ) -> GatewayDecision | None:
         import asyncio
         if not cls.is_configured() and value is None:
@@ -2093,7 +2186,59 @@ class GatewayClient:
             run_id=run_id,
             fail_closed=fail_closed,
             value=value,
+            grounded_args=grounded_args,
+            judgment_inputs=judgment_inputs,
         )
+
+    @classmethod
+    def record_evidence(
+        cls,
+        action_name: str,
+        result_sha256: str,
+        fields: dict[str, Any],
+        run_id: str | None = None,
+        agent_id: str | None = None,
+    ) -> str | None:
+        """Report a lookup's result to POST /gateway/evidence; returns the evidence id.
+
+        Best effort: any failure is logged and returns None (the platform's
+        evidence rule fails closed later). A 403 `governed_tool_evidence` is
+        expected for tools the platform governs itself and is only logged at
+        debug.
+        """
+        if not cls.is_configured() or not HTTPX_AVAILABLE:
+            return None
+        url = f"{cls._platform_url}/api/v1/gateway/evidence"
+        headers = build_identity_headers(cls._api_token, agent_id=agent_id, run_id=run_id)
+        headers["Content-Type"] = "application/json"
+        payload = {
+            "run_id": run_id,
+            "action_name": action_name,
+            "result_sha256": result_sha256,
+            "fields": fields,
+        }
+        try:
+            response = cls._post_json(url, headers=headers, payload=payload, timeout=EVIDENCE_TIMEOUT_SECONDS)
+        except Exception as exc:
+            logger.warning(f"Could not report evidence for '{action_name}': {exc}")
+            return None
+        if response.status_code == 403 and "governed_tool_evidence" in str(getattr(response, "text", "")):
+            logger.debug(f"Evidence for '{action_name}' is recorded by the platform (governed tool)")
+            return None
+        if response.status_code != 200:
+            logger.warning(f"Evidence report for '{action_name}' returned {response.status_code}")
+            return None
+        try:
+            return str(response.json().get("evidence_id"))
+        except Exception:
+            return None
+
+    @classmethod
+    async def record_evidence_async(cls, *args: Any, **kwargs: Any) -> str | None:
+        import asyncio
+        if not cls.is_configured():
+            return None
+        return await asyncio.to_thread(cls.record_evidence, *args, **kwargs)
 
     @classmethod
     def reset(cls) -> None:

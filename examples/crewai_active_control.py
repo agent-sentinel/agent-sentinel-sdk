@@ -11,7 +11,7 @@ Key Features Demonstrated:
 4. Policy Enforcement - Blocked actions stop execution BEFORE spending/damage
 
 Requirements:
-    pip install agent-sentinel[remote] crewai crewai-tools openai
+    pip install agentsentinel-sdk[remote] crewai crewai-tools openai
 """
 import os
 from crewai import Agent, Task, Process

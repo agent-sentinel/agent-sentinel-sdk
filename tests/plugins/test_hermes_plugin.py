@@ -618,6 +618,9 @@ def test_plugin_yaml():
     assert manifest["description"] == DESC
     assert manifest["version"] == json.loads((ROOT / "vendor" / "BUNDLE.json").read_text())["version"]
     assert manifest["provides_hooks"] == ["pre_tool_call", "post_api_request"]
+    # The Hermes catalog requires the floor here as well as in the entry: v0.21.6 added the
+    # pre_tool_call "approve" directive and post_api_request.
+    assert manifest["requires_hermes"] == ">=0.21.6"
 
 
 def test_register_registers_both_hooks(plugin):

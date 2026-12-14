@@ -105,7 +105,7 @@ def auto_register_tools(
     except ImportError:
         raise ImportError(
             "httpx is required for auto-registration. "
-            "Install with: pip install agent-sentinel[remote]"
+            "Install with: pip install agentsentinel-sdk[remote]"
         )
 
     tool_defs = discover_tools(modules)

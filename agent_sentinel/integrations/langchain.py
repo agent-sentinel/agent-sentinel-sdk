@@ -38,6 +38,7 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import time
 from typing import Any
@@ -92,6 +93,31 @@ def _remediation_payload_of(error) -> dict | None:
 
 
 
+
+def _enforcement_only(fn):
+    """
+    Let only policy-enforcement errors escape a callback.
+
+    The handler sets ``raise_error = True`` so LangChain does not swallow a
+    block. That makes every exception in a callback propagate, including ones
+    from tracking code (odd ``serialized``/``output`` shapes, ledger writes).
+    Those are telemetry and must never break the user's chain, so they are
+    logged here and only AgentSentinelError (budget, policy, evidence) escapes.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except AgentSentinelError:
+            raise
+        except Exception:
+            logger.exception("SentinelCallbackHandler.%s failed; ignored", fn.__name__)
+            return None
+
+    return wrapper
+
+
 class SentinelCallbackHandler(BaseCallbackHandler):
     """
     Active Sentinel Handler for LangChain.
@@ -118,6 +144,11 @@ class SentinelCallbackHandler(BaseCallbackHandler):
         tags: Optional tags to apply to all tracked actions
     """
     
+    # LangChain's callback manager logs and swallows an exception raised by a
+    # handler unless the handler sets raise_error. Without it a blocked tool or
+    # LLM call is reported and then runs anyway.
+    raise_error = True
+
     def __init__(
         self,
         run_name: str | None = None,
@@ -159,7 +190,13 @@ class SentinelCallbackHandler(BaseCallbackHandler):
     # 1. Active Policy Enforcement (The "Visa Check")
     # =========================================================================
     
-    def _enforce_policy(self, action_name: str, cost: float, metadata: dict[str, Any]) -> None:
+    def _enforce_policy(
+        self,
+        action_name: str,
+        cost: float,
+        metadata: dict[str, Any],
+        hold_for_approval: bool = False,
+    ) -> None:
         """
         Helper to check policy and record interventions if blocked.
         
@@ -199,7 +236,16 @@ class SentinelCallbackHandler(BaseCallbackHandler):
             
             # The Authorization Step - check if action is allowed
             PolicyEngine.check_action(action_name, cost)
-            
+
+            if hold_for_approval and PolicyEngine.requires_approval(action_name, cost):
+                raise PolicyViolationError(
+                    f"Action '{action_name}' requires human approval and was held "
+                    "before running. This callback handler cannot wait for an "
+                    "approval; route the tool through SentinelToolExecutor or "
+                    "@guarded_action to request one.",
+                    action_name=action_name,
+                )
+
         except (BudgetExceededError, PolicyViolationError) as e:
             # The "Transaction Declined" Step
             logger.warning(f"Sentinel Blocked Action '{action_name}': {e}")
@@ -234,6 +280,7 @@ class SentinelCallbackHandler(BaseCallbackHandler):
     # 2. Sync Handlers (For standard Agents)
     # =========================================================================
     
+    @_enforcement_only
     def on_llm_start(
         self,
         serialized: dict[str, Any],
@@ -248,7 +295,7 @@ class SentinelCallbackHandler(BaseCallbackHandler):
         """Run when LLM starts running. Enforces policy before execution."""
         self._call_times[str(run_id)] = time.perf_counter()
         
-        model_name = serialized.get("name", "unknown_model")
+        model_name = (serialized or {}).get("name", "unknown_model")
         
         # AUTHORIZE: Check if LLM call is allowed before making the API call
         # We don't know exact cost yet, but we check if we're already over budget
@@ -265,6 +312,7 @@ class SentinelCallbackHandler(BaseCallbackHandler):
         
         logger.debug(f"LLM authorized and started: {model_name} (run_id: {run_id})")
     
+    @_enforcement_only
     def on_llm_end(
         self,
         response: LLMResult,
@@ -345,6 +393,7 @@ class SentinelCallbackHandler(BaseCallbackHandler):
             f"Duration: {duration:.2f}s"
         )
     
+    @_enforcement_only
     def on_llm_error(
         self,
         error: Exception | KeyboardInterrupt,
@@ -381,6 +430,7 @@ class SentinelCallbackHandler(BaseCallbackHandler):
         
         logger.error(f"LLM error (run_id: {run_id}): {error}")
     
+    @_enforcement_only
     def on_tool_start(
         self,
         serialized: dict[str, Any],
@@ -398,7 +448,7 @@ class SentinelCallbackHandler(BaseCallbackHandler):
         
         self._call_times[str(run_id)] = time.perf_counter()
         
-        tool_name = serialized.get("name", "unknown_tool")
+        tool_name = (serialized or {}).get("name", "unknown_tool")
         self._tool_names[str(run_id)] = tool_name
 
         # AUTHORIZE: Check if tool is allowed before running
@@ -407,15 +457,17 @@ class SentinelCallbackHandler(BaseCallbackHandler):
             action_name=tool_name, 
             cost=0.0,
             metadata={
-                "input": input_str[:200] if input_str else None,  # Truncate for safety
+                "input": str(input_str)[:200] if input_str else None,  # Truncate for safety
                 "tool": tool_name,
                 "run_id": str(run_id),
                 "parent_run_id": str(parent_run_id) if parent_run_id else None,
-            }
+            },
+            hold_for_approval=True,
         )
         
         logger.debug(f"Tool authorized and started: {tool_name} (run_id: {run_id})")
     
+    @_enforcement_only
     def on_tool_end(
         self,
         output: str,
@@ -456,13 +508,14 @@ class SentinelCallbackHandler(BaseCallbackHandler):
                     "run_name": self.run_name,
                     "run_id": str(run_id),
                     "parent_run_id": str(parent_run_id) if parent_run_id else None,
-                    "output_preview": output[:200] if output else None,
+                    "output_preview": str(output)[:200] if output else None,
                 },
                 tags=combined_tags,
             )
 
         logger.debug(f"Tool completed (run_id: {run_id}) in {duration:.2f}s")
     
+    @_enforcement_only
     def on_tool_error(
         self,
         error: Exception | KeyboardInterrupt,
@@ -502,6 +555,7 @@ class SentinelCallbackHandler(BaseCallbackHandler):
         
         logger.error(f"Tool error (run_id: {run_id}): {error}")
     
+    @_enforcement_only
     def on_agent_action(
         self,
         action: AgentAction,
@@ -519,6 +573,7 @@ class SentinelCallbackHandler(BaseCallbackHandler):
             f"Agent action: {action.tool} with input: {action.tool_input}"
         )
     
+    @_enforcement_only
     def on_agent_finish(
         self,
         finish: AgentFinish,
@@ -531,6 +586,7 @@ class SentinelCallbackHandler(BaseCallbackHandler):
         """Run when agent finishes."""
         logger.debug(f"Agent finished (run_id: {run_id})")
     
+    @_enforcement_only
     def on_chain_start(
         self,
         serialized: dict[str, Any],
@@ -545,9 +601,10 @@ class SentinelCallbackHandler(BaseCallbackHandler):
         """Run when chain starts."""
         self._call_times[str(run_id)] = time.perf_counter()
         
-        chain_type = serialized.get("name", "unknown_chain")
+        chain_type = (serialized or {}).get("name", "unknown_chain")
         logger.debug(f"Chain started: {chain_type} (run_id: {run_id})")
     
+    @_enforcement_only
     def on_chain_end(
         self,
         outputs: dict[str, Any],
@@ -565,6 +622,7 @@ class SentinelCallbackHandler(BaseCallbackHandler):
         
         logger.debug(f"Chain completed (run_id: {run_id}) in {duration:.2f}s")
     
+    @_enforcement_only
     def on_chain_error(
         self,
         error: Exception | KeyboardInterrupt,

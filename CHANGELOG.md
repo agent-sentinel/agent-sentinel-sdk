@@ -5,6 +5,80 @@ All notable changes to AgentSentinel SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.8.0] - 2026-12-14
+
+### Added
+
+- **Judgment step inputs.** For actions a synced policy's judgment rule covers,
+  authorize requests now carry `judgment_inputs`: the text of the named
+  arguments (dotted paths resolved against the real call arguments;
+  non-strings JSON-encoded). A value over 8 KB is omitted, so the platform
+  holds the call for a person. Building the inputs never raises.
+- **Evidence and grounded arguments reported to the platform.** When a
+  gateway is configured, a successful call to an action that a synced policy
+  names as a lookup (`evidence_requirements` or a grounding rule source) now
+  posts its result's sha256 and only the named fields to
+  `POST /gateway/evidence` before returning to the caller, and authorize
+  requests carry `grounded_args` for actions with grounding rules. Reporting
+  is best effort: a failure logs a warning and the lookup still returns.
+  Results that are not JSON-serialisable are hashed as `str(result)`.
+- **PydanticAI, LlamaIndex and Google ADK adapters**
+  (`SentinelPydanticAITools`, `SentinelLlamaIndexTools`,
+  `SentinelGoogleADKTools`), with extras `pydantic-ai`, `llama-index` and
+  `google-adk`. A blocked call returns the remediation to the model as the
+  tool's output instead of raising into the agent loop.
+- **LiveKit Agents and Pipecat adapters** (`SentinelLiveKitTools`,
+  `SentinelPipecatTools`), with extras `livekit-agents` and `pipecat`, for
+  voice agents. A call held for human approval returns a spoken hold message
+  ("I need to confirm that with a colleague. I'll get back to you shortly.");
+  a denied call returns the remediation text. Neither raises into the
+  pipeline. Pipecat's current releases do not install on Python 3.15, so the
+  Pipecat adapter is untested against the real framework there.
+
+- **`wait_for_approval` option** on `guarded_action` and
+  `SentinelToolExecutor` (default `True`, unchanged behaviour). With `False`,
+  an action that needs human approval creates the request but does not wait:
+  it raises the new `ApprovalPendingError` (carrying `approval_request_id`),
+  and `ToolResult.approval_pending` is true. The LiveKit and Pipecat adapters
+  use it so a voice agent answers at once; only a pending approval is spoken
+  as the hold message, and timeouts, rejections, misconfiguration and denials
+  are spoken as denials.
+- **`GatewayDecision.missing` and `GatewayDecision.decision_id`.** A deny or
+  hold now lists what is absent (`missing`, empty if nothing), and every
+  decision carries the signed decision row's ID (`decision_id`).
+- **Execution reports on ingest.** Each ledger entry the SDK sends now carries
+  an `execution` report: whether the provider was called, the execution status
+  (`succeeded`, `failed`, `not_executed` or `unknown`) and the `decision_id` it
+  ran under. The platform records it as caller-reported.
+
+### Changed
+
+- **Grounding rules from several policies merge per field.** Policy sync used
+  to keep one policy's grounding rules per action (the last one synced). It now
+  merges them per action and argument, so every covering policy's rule is
+  sent; a later policy wins only for an argument both rule. This is stricter.
+- **`[all]` and `[integrations]` extras are larger.** They now also install
+  `pydantic-ai-slim`, `llama-index-core` and `google-adk`.
+
+- **LangChain: blocks now actually block.** `SentinelCallbackHandler` raised
+  on a denied tool or an exhausted budget, but LangChain logs and discards
+  exceptions raised by a callback handler unless the handler sets
+  `raise_error`. The denied tool still ran. The handler now sets
+  `raise_error = True`, so a policy block (including under
+  `fail_closed_writes` with no policy configured) stops the call. If you relied
+  on the old behaviour, your chain will now see `PolicyViolationError` or
+  `BudgetExceededError`. Only those enforcement errors escape: the handler's
+  tracking callbacks (token costs, ledger writes, chain start/end) log and
+  ignore their own failures, so they cannot break a chain.
+- **LangChain and CrewAI: approval-required tools are held.** A tool that your
+  policy marks as needing human approval used to run unchecked through
+  `SentinelCallbackHandler` and `SentinelCrew`. It is now held before it runs
+  (`PolicyViolationError`), including when an `ApprovalClient` is configured:
+  these two integrations cannot wait for an approval. To request and wait for
+  one, run the tool through `SentinelToolExecutor` or `@guarded_action`.
+
 ## [0.7.1] - 2026-12-11
 
 Security fixes for the local checks (`agentsentinel-runtime check`) and the

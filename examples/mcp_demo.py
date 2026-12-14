@@ -15,7 +15,7 @@ Features demonstrated:
 8. Resource access
 
 Requirements:
-    pip install agent-sentinel[remote]
+    pip install agentsentinel-sdk[remote]
 
 Usage:
     export AGENT_SENTINEL_PLATFORM_URL="http://localhost:8000"

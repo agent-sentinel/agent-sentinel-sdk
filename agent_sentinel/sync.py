@@ -107,7 +107,7 @@ class BackgroundSync:
         if not HTTPX_AVAILABLE:
             logger.warning(
                 "httpx not installed. Remote sync disabled. "
-                "Install with: pip install agent-sentinel[remote]"
+                "Install with: pip install agentsentinel-sdk[remote]"
             )
             config.enabled = False
         
@@ -667,7 +667,7 @@ class ManualSync:
         if not HTTPX_AVAILABLE:
             logger.warning(
                 "httpx not installed. ManualSync disabled. "
-                "Install with: pip install agent-sentinel[remote]"
+                "Install with: pip install agentsentinel-sdk[remote]"
             )
             config.enabled = False
 

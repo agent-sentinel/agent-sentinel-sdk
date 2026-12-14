@@ -164,7 +164,7 @@ class MCPClient:
         if not HTTPX_AVAILABLE:
             raise RuntimeError(
                 "httpx is required for MCP client. "
-                "Install with: pip install agent-sentinel[remote]"
+                "Install with: pip install agentsentinel-sdk[remote]"
             )
         
         self.platform_url = resolve_platform_url(platform_url)

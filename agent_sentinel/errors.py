@@ -606,6 +606,37 @@ class ReplayDivergenceError(AgentSentinelError):
         )
 
 
+class ApprovalPendingError(AgentSentinelError):
+    """
+    Raised instead of waiting when an action needs human approval and the
+    caller asked not to block (``wait_for_approval=False``).
+
+    The approval request has been created; this only means "not decided yet".
+    A voice agent uses it to tell the caller to hold. It is not a denial and
+    not a timeout.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        action_name: str | None = None,
+        approval_request_id: str | None = None,
+    ):
+        self.action_name = action_name
+        self.approval_request_id = approval_request_id
+        details: dict[str, Any] = {"reason_code": "APPROVAL_PENDING"}
+        if action_name:
+            details["action_name"] = action_name
+        if approval_request_id:
+            details["approval_request_id"] = approval_request_id
+        super().__init__(
+            message=message,
+            error_code="APPROVAL_PENDING",
+            details=details,
+            recoverable=True,
+        )
+
+
 class NetworkError(AgentSentinelError):
     """Raised when network communication fails."""
     

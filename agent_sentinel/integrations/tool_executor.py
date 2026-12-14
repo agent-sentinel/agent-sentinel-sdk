@@ -7,6 +7,7 @@ instead of raising exceptions — enabling LLM self-repair loops.
 """
 from __future__ import annotations
 
+import functools
 import inspect
 import json
 import logging
@@ -72,6 +73,18 @@ class ToolResult:
     error: str | None = None
     remediation: dict | None = None
 
+    @property
+    def approval_pending(self) -> bool:
+        """True when the call was stopped because approval has been requested
+        but not yet decided (only with ``wait_for_approval=False``). Requires a
+        real approval request id: a hold with none is never pending."""
+        remediation = self.remediation or {}
+        return bool(
+            self.blocked
+            and remediation.get("error_type") == "ApprovalPendingError"
+            and (remediation.get("details") or {}).get("approval_request_id")
+        )
+
     def to_dict(self) -> dict:
         return {
             "tool_call_id": self.tool_call_id,
@@ -81,6 +94,18 @@ class ToolResult:
             "error": self.error,
             "remediation": self.remediation,
         }
+
+    def model_payload(self) -> dict:
+        """Blocked-call payload shown to the model in place of the tool output."""
+        return {
+            "error": self.error,
+            "blocked": True,
+            "remediation": self.remediation,
+        }
+
+    def model_text(self) -> str:
+        """JSON text of ``model_payload`` for frameworks that expect a string."""
+        return json.dumps(self.model_payload(), default=str)
 
 
 ToolConfig = dict[str, Any]  # {produces_evidence, is_commit, requires, ...}
@@ -104,7 +129,14 @@ class SentinelToolExecutor:
         result = executor.execute_tool("lookup_order", {"order_id": "123"}, tool_call_id="tc_1")
     """
 
-    def __init__(self, tools: dict[str, ToolSpec] | None = None):
+    def __init__(
+        self,
+        tools: dict[str, ToolSpec] | None = None,
+        wait_for_approval: bool = True,
+    ):
+        # False: a call needing human approval returns at once with a blocked
+        # result (see ToolResult.approval_pending) instead of waiting.
+        self._wait_for_approval = wait_for_approval
         self._tools: dict[str, Callable] = {}
         self._configs: dict[str, ToolConfig] = {}
         self._originals: dict[str, Callable] = {}
@@ -120,6 +152,8 @@ class SentinelToolExecutor:
             "name": name,
             **{k: v for k, v in config.items() if v is not None},
         }
+        if not self._wait_for_approval:
+            guarded_config["wait_for_approval"] = False
         wrapped = guarded_action(**guarded_config)(func)
         self._tools[name] = wrapped
         self._configs[name] = config
@@ -211,6 +245,50 @@ class SentinelToolExecutor:
                 error=str(e),
                 remediation=_remediation_of(e),
             )
+
+    def as_callable(
+        self,
+        name: str,
+        on_blocked: Callable[[ToolResult], Any] | None = None,
+    ) -> Callable[..., Any]:
+        """
+        Return a plain function that runs ``name`` through policy enforcement.
+
+        The function keeps the original's name, docstring, signature and type
+        hints, so a framework that builds a tool schema from it (PydanticAI,
+        LlamaIndex, Google ADK) sees the same schema as the unguarded tool.
+
+        A blocked call returns ``on_blocked(result)`` (default: the JSON
+        remediation text) as the tool's output instead of raising into the
+        framework's loop. An exception raised by the tool body is not a policy
+        decision and propagates unchanged.
+        """
+        original = self._originals[name]
+        render = on_blocked or ToolResult.model_text
+        signature = inspect.signature(original)
+
+        def bind(args: tuple, kwargs: dict) -> dict[str, Any]:
+            try:
+                return dict(signature.bind(*args, **kwargs).arguments)
+            except TypeError:
+                # Let the guarded call report the bad arguments itself.
+                return dict(kwargs)
+
+        if inspect.iscoroutinefunction(original):
+
+            @functools.wraps(original)
+            async def guarded_async(*args: Any, **kwargs: Any) -> Any:
+                result = await self.async_execute_tool(name, bind(args, kwargs))
+                return render(result) if result.blocked else result.output
+
+            return guarded_async
+
+        @functools.wraps(original)
+        def guarded(*args: Any, **kwargs: Any) -> Any:
+            result = self.execute_tool(name, bind(args, kwargs))
+            return render(result) if result.blocked else result.output
+
+        return guarded
 
     def get_tool_names(self) -> list[str]:
         """Get list of registered tool names."""

@@ -8,7 +8,7 @@ This example demonstrates the robust LangChain integration that includes:
 4. Context propagation (agent identity persists through chain)
 
 Requirements:
-    pip install agent-sentinel[remote] langchain langchain-openai openai pyyaml
+    pip install agentsentinel-sdk[remote] langchain langchain-openai openai pyyaml
 """
 import os
 import asyncio

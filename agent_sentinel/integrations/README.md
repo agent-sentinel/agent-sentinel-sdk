@@ -38,7 +38,7 @@ pip install agent-sentinel crewai crewai-tools
 pip install agent-sentinel openai anthropic google-generativeai
 
 # Everything (all integrations)
-pip install agent-sentinel[remote] langchain crewai openai anthropic google-generativeai
+pip install agentsentinel-sdk[remote] langchain crewai openai anthropic google-generativeai
 ```
 
 ## Quick Start

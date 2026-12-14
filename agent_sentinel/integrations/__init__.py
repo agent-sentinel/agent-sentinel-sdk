@@ -8,6 +8,7 @@ Integrations:
 - LangChain: Callback handler for tracing chains, agents, and tools
 - CrewAI: Wrapper for crew actions and task execution
 - AutoGen: Inspector for agent-to-agent communication monitoring
+- PydanticAI, LlamaIndex, Google ADK, LiveKit Agents, Pipecat: guarded tool sets for each framework
 - LLM Providers: Instrumentation for OpenAI, Anthropic, Grok, and Gemini
 
 Usage:
@@ -61,6 +62,32 @@ try:
     __all__.append("SentinelToolNode")
 except Exception:
     SentinelToolNode = None  # type: ignore
+
+# PydanticAI, LlamaIndex, Google ADK, LiveKit Agents and Pipecat are heavy to import (and noisy), so
+# their adapters load on first attribute access rather than on every
+# ``import agent_sentinel.integrations``. A missing framework gives None.
+_LAZY_ADAPTERS = {
+    "SentinelPydanticAITools": ".pydantic_ai",
+    "SentinelLlamaIndexTools": ".llama_index",
+    "SentinelGoogleADKTools": ".google_adk",
+    "SentinelLiveKitTools": ".livekit_agents",
+    "SentinelPipecatTools": ".pipecat",
+}
+__all__.extend(_LAZY_ADAPTERS)
+
+
+def __getattr__(name: str):
+    module_name = _LAZY_ADAPTERS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+
+    try:
+        value = getattr(importlib.import_module(module_name, __name__), name)
+    except Exception:
+        value = None
+    globals()[name] = value
+    return value
 
 try:
     from .registry import auto_register_tools, discover_tools

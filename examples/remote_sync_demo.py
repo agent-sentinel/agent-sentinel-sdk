@@ -11,7 +11,7 @@ This example demonstrates remote sync to the platform:
 Prerequisites:
 1. Platform must be running (docker compose up)
 2. You need a JWT token or API key for authentication
-3. Install with remote support: pip install agent-sentinel[remote]
+3. Install with remote support: pip install agentsentinel-sdk[remote]
 
 Run this example:
     python3 examples/remote_sync_demo.py

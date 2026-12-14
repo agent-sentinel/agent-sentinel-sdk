@@ -10,6 +10,7 @@ This module provides the client-side implementation for the Approval Inbox featu
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import time
 import threading
@@ -19,10 +20,21 @@ from datetime import datetime
 from enum import Enum, StrEnum
 
 from .context import build_identity_headers
-from .errors import PolicyViolationError, TimeoutError, NetworkError, ConfigurationError
+from .errors import ApprovalPendingError, PolicyViolationError, TimeoutError, NetworkError, ConfigurationError
 from ._defaults import resolve_api_token, resolve_platform_url
 
 logger = logging.getLogger("agent_sentinel.approval")
+
+# Whether the action now running may block until a human decides. guarded_action
+# sets it per call (``wait_for_approval``); every approval wait consults it.
+_WAIT_FOR_APPROVAL: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "agent_sentinel_wait_for_approval", default=True
+)
+
+
+def waits_for_approval() -> bool:
+    """False inside a call made with ``wait_for_approval=False``."""
+    return _WAIT_FOR_APPROVAL.get()
 
 # Try to import httpx for remote sync
 try:
@@ -298,7 +310,7 @@ class ApprovalClient:
         
         if not HTTPX_AVAILABLE:
             raise ConfigurationError(
-                "httpx not installed. Install with: pip install agent-sentinel[remote]"
+                "httpx not installed. Install with: pip install agentsentinel-sdk[remote]"
             )
         
         url = f"{cls._config.platform_url}/api/v1/approvals"
@@ -555,7 +567,13 @@ class ApprovalClient:
 
         # Submit the request
         approval_id = cls.submit_request(request)
-        
+        if not waits_for_approval():
+            raise ApprovalPendingError(
+                f"Approval requested for '{action_name}'; not waiting for a decision",
+                action_name=action_name,
+                approval_request_id=approval_id,
+            )
+
         # Poll until decision
         start_time = time.time()
         poll_interval = cls._config.poll_interval if cls._config else 5.0
@@ -679,7 +697,13 @@ class ApprovalClient:
         # Submit the request (sync call in executor)
         loop = asyncio.get_event_loop()
         approval_id = await loop.run_in_executor(None, cls.submit_request, request)
-        
+        if not waits_for_approval():
+            raise ApprovalPendingError(
+                f"Approval requested for '{action_name}'; not waiting for a decision",
+                action_name=action_name,
+                approval_request_id=approval_id,
+            )
+
         # Poll until decision
         start_time = time.time()
         poll_interval = cls._config.poll_interval if cls._config else 5.0

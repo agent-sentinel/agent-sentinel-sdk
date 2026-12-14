@@ -145,6 +145,7 @@ class Ledger:
         reservation_id: str | None = None,
         value_reservation_id: str | None = None,
         value_settle: str | None = None,
+        execution: dict[str, Any] | None = None,
     ):
         """
         Appends a structured log entry to the local JSONL file.
@@ -171,6 +172,9 @@ class Ledger:
             inputs_redacted: True if the caller already stripped secrets out of
                 `inputs` (e.g. via redaction.redact_inputs). Recorded on the
                 entry so downstream consumers know inputs were sanitized.
+            execution: Whether the provider was called:
+                {"provider_called", "execution_status", "provider_result_ref",
+                "source", "decision_id"}. Omitted from the entry when None.
             impact: Declared impact of the action ("read", "low", "medium",
                 or "high", see guarded_action(impact=...)). Sent to the
                 platform in this same entry on ingest.
@@ -221,6 +225,10 @@ class Ledger:
             # "release" (the action did not run).
             entry["value_reservation_id"] = value_reservation_id
             entry["value_settle"] = value_settle or "reconcile"
+        if execution is not None:
+            # Whether the provider was called (C2); the platform records it as
+            # caller-reported.
+            entry["execution"] = execution
 
         try:
             with cls._write_lock:

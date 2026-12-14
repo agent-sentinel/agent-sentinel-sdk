@@ -5,7 +5,7 @@ This example demonstrates how to use SentinelCrew to automatically
 track CrewAI crew execution, task completion, and costs.
 
 Requirements:
-    pip install agent-sentinel[remote] crewai crewai-tools openai
+    pip install agentsentinel-sdk[remote] crewai crewai-tools openai
 """
 import os
 from crewai import Agent, Task, Crew, Process

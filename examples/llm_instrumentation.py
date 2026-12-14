@@ -5,7 +5,7 @@ This example demonstrates automatic cost tracking for OpenAI, Anthropic,
 Grok, and Gemini LLM providers using transparent instrumentation.
 
 Requirements:
-    pip install agent-sentinel[remote]
+    pip install agentsentinel-sdk[remote]
     pip install openai  # For OpenAI/Grok
     pip install anthropic  # For Anthropic
     pip install google-generativeai  # For Gemini

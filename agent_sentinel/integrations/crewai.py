@@ -315,6 +315,14 @@ class SentinelCrew:
                         if self.enforce_policies:
                             try:
                                 PolicyEngine.check_action(t_name, cost=0.0, kwargs=kwargs)
+                                if PolicyEngine.requires_approval(t_name, cost=0.0):
+                                    raise PolicyViolationError(
+                                        f"Action '{t_name}' requires human approval and "
+                                        "was held before running. SentinelCrew cannot "
+                                        "wait for an approval; use @guarded_action or "
+                                        "SentinelToolExecutor to request one.",
+                                        action_name=t_name,
+                                    )
                             except EvidenceViolationError as e:
                                 logger.warning(f"Sentinel blocked tool '{t_name}' (evidence): {e}")
 

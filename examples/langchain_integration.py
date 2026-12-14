@@ -8,7 +8,7 @@ For advanced features including policy enforcement, intervention recording,
 and async support, see: langchain_policy_enforcement.py
 
 Requirements:
-    pip install agent-sentinel[remote] langchain langchain-openai openai
+    pip install agentsentinel-sdk[remote] langchain langchain-openai openai
 """
 import os
 from langchain.chat_models import ChatOpenAI
